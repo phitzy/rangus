@@ -22,7 +22,8 @@ from rangus.utils.email_extract import extract_emails, belongs_to_domain
 from rangus.utils.http import fetch_text
 from rangus.utils.rate_limit import polite_delay
 
-console = Console()
+# Progress goes to stderr so results on stdout can be piped cleanly.
+console = Console(stderr=True)
 
 
 class SearchBlockedError(RuntimeError):

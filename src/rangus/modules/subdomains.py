@@ -18,7 +18,8 @@ from rich.console import Console
 from rangus.core.models import SubdomainResult
 from rangus.utils.http import fetch_json, fetch_text
 
-console = Console()
+# Progress goes to stderr so results on stdout can be piped cleanly.
+console = Console(stderr=True)
 
 
 def _normalize_name(name: str) -> str:
