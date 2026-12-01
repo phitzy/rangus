@@ -191,6 +191,16 @@ def test_monitor_init_and_missing_config(tmp_path):
     assert path.exists()
 
 
+def test_monitor_config_defaults_to_rangus_toml(world, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["monitor", "--init"]).exit_code == 0
+    assert (tmp_path / "rangus.toml").exists()
+    world["subs"] = {"example.com": ["a.example.com"]}
+    result = runner.invoke(app, ["monitor", "-q", "-f", "plain"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "a.example.com\n"
+
+
 def test_monitor_bad_interval(tmp_path):
     result = runner.invoke(app, ["monitor", str(tmp_path / "x.toml"), "--every", "5s"])
     assert result.exit_code == 1

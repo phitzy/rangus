@@ -135,8 +135,9 @@ A few details:
 `rangus monitor` runs recon over a list of targets from a TOML file and shows **only what's new** for each one. Every target keeps its own baseline in `state_dir`.
 
 ```bash
-rangus monitor rangus.toml --init   # write a commented starter config
-rangus monitor rangus.toml          # run every target once
+rangus monitor --init               # write a commented starter ./rangus.toml
+rangus monitor                      # run every target in ./rangus.toml once
+rangus monitor ~/recon/clients.toml # or point it at any other config file
 ```
 
 ```toml

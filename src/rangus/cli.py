@@ -338,7 +338,11 @@ def _load_monitor_config(config: Path) -> monitor_mod.MonitorConfig:
 
 @app.command()
 def monitor(
-    config: Path = typer.Argument(..., help="TOML file listing targets (create one with --init)"),
+    config: Path = typer.Argument(
+        Path("rangus.toml"),
+        help="TOML file listing targets (create one with --init)",
+        show_default=True,
+    ),
     init: bool = typer.Option(False, "--init", help="Write a starter config to CONFIG and exit"),
     every: str | None = typer.Option(
         None,
