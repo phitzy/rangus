@@ -15,6 +15,8 @@ across the rest.
 from __future__ import annotations
 
 import re
+import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -52,19 +54,45 @@ def _collect(raw_names: Iterable[str], domain: str) -> set[str]:
     return {n for n in names if _is_valid_subdomain(n, domain)}
 
 
-def _from_crtsh(domain: str) -> set[str]:
-    """Query crt.sh Certificate Transparency logs."""
-    data = fetch_json(f"https://crt.sh/?q=%.{domain}&output=json", retries=3)
+# crt.sh is slow for big domains (20-60 s seen), so it gets a longer timeout.
+# Its answer also holds the email identities the emails module uses, so a
+# successful answer is cached briefly and `recon` only downloads it once.
+_CRTSH_TIMEOUT = 90.0
+_CRTSH_TTL = 600.0
+_crtsh_cache: dict[str, tuple[float, list[str]]] = {}
+_crtsh_lock = threading.Lock()
+
+
+def crtsh_identities(domain: str) -> list[str]:
+    """
+    Every identity (DNS name or email address) on crt.sh certificates for
+    `domain` and its subdomains, as raw strings. Cached for a few minutes.
+    Raises on failure (failures are never cached).
+    """
+    with _crtsh_lock:
+        hit = _crtsh_cache.get(domain)
+        if hit and time.monotonic() - hit[0] < _CRTSH_TTL:
+            return hit[1]
+
+    data = fetch_json(
+        f"https://crt.sh/?q=%.{domain}&output=json", retries=3, timeout=_CRTSH_TIMEOUT
+    )
     if not isinstance(data, list):
         raise SourceError("returned no usable data")
+    identities: list[str] = []
+    for entry in data:
+        raw = entry.get("name_value") if isinstance(entry, dict) else None
+        if isinstance(raw, str):
+            identities.extend(p for p in _SPLIT_RE.split(raw) if p)
 
-    def raw_names() -> Iterable[str]:
-        for entry in data:
-            raw = entry.get("name_value") if isinstance(entry, dict) else None
-            if isinstance(raw, str):
-                yield from _SPLIT_RE.split(raw)
+    with _crtsh_lock:
+        _crtsh_cache[domain] = (time.monotonic(), identities)
+    return identities
 
-    return _collect(raw_names(), domain)
+
+def _from_crtsh(domain: str) -> set[str]:
+    """Query crt.sh Certificate Transparency logs."""
+    return _collect(crtsh_identities(domain), domain)
 
 
 def _from_hackertarget(domain: str) -> set[str]:

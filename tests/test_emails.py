@@ -47,6 +47,19 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr(emails, "polite_delay", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def quiet_other_sources(monkeypatch):
+    """These tests are about DuckDuckGo: certs and wayback answer with nothing."""
+    from rangus.modules import subdomains
+    from rangus.utils.http import HTTPError
+
+    def not_archived(url, retries=None, timeout=None):
+        raise HTTPError("404", 404)
+
+    monkeypatch.setattr(subdomains, "crtsh_identities", lambda domain: [])
+    monkeypatch.setattr(emails, "fetch", not_archived)
+
+
 def stub_pages(monkeypatch, pages):
     """Make each search call return the next page in `pages`."""
     it = iter(pages)

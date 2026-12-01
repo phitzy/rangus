@@ -2,7 +2,7 @@
 
 **Passive reconnaissance tool for email discovery and supporting OSINT data.**
 
-Inspired by tools like DNSDumpster, `rangus` focuses on *passive-only* techniques that are useful in day-to-day security work: search-engine dorking for emails, certificate-transparency subdomain discovery, and clean structured output. No active scanning, no intrusive probes.
+Inspired by tools like DNSDumpster, `rangus` focuses on *passive-only* techniques that are useful in day-to-day security work: email discovery from certificate logs, archived pages and (Google) dorking, subdomain discovery, and clean structured output. No active scanning, no intrusive probes.
 
 Built to be practical while clearly demonstrating OSINT methodology, ethical constraints, and solid software engineering practices.
 
@@ -22,7 +22,7 @@ Most recon tools either:
 
 | Area            | What it does                                                         | Status   |
 |-----------------|----------------------------------------------------------------------|----------|
-| Emails          | Curated dorks against DuckDuckGo HTML, with bot-challenge detection  | Working  |
+| Emails          | CT-log identities + Wayback-archived contact pages + DuckDuckGo dorks; manual Google dorking via `--show-dorks` / `--import` | Working  |
 | Subdomains      | 5 keyless sources (crt.sh, CertSpotter, HackerTarget, subdomain.center, urlscan.io), queried in parallel and deduped | Working  |
 | Full recon      | Both modules in one run, one report                                  | Working  |
 | Output formats  | Terminal table, JSON, CSV, plain (one result per line)               | Working  |
@@ -53,8 +53,9 @@ Requires Python 3.12+.
 # Emails for a domain (terminal table)
 rangus emails example.com
 
-# Just print the dorks, to run them by hand in a browser
+# Google dorking by hand: print Google links, save the result pages, extract
 rangus emails example.com --show-dorks
+rangus emails example.com --import saved-pages/
 
 # Subdomains only
 rangus subdomains example.com
@@ -183,14 +184,30 @@ You can also use `--every 6h` (also `30m`, `1d`, or plain seconds; minimum 60s) 
 |------|-----------------------------------------------------------------|
 | 0    | Success (including "no results")                                |
 | 1    | Error (e.g. invalid domain, every subdomain source down, `-o` not writable) or bad `--diff` file |
-| 2    | `emails`: the search engine blocked the run before any results  |
+| 2    | `emails`: nothing found by any source and DuckDuckGo was blocked |
 | 3    | `monitor --exit-code`: something new was found                  |
 
 ---
 
 ## How it works
 
-**Emails.** `rangus` builds a short list of dorks (`site:example.com "@example.com"`, `site:example.com filetype:pdf ...`, and so on) and sends them to DuckDuckGo's HTML endpoint with a randomized 2–5 second delay between queries. DuckDuckGo is used instead of Google because it tolerates light automated use better. Each page is checked for a bot challenge first. If the run is blocked before finding anything, it stops and says so instead of reporting a false "no results". Emails are pulled out of the HTML (handling search-term highlighting, HTML entities and simple `[at]`/`[dot]` obfuscation) and kept only if they belong to the target domain or its subdomains. Use `--debug DIR` to save every raw results page for inspection.
+**Emails.** Three automatic sources, all passive and keyless. When two sources find the same address, it's credited to the first one in this order:
+
+| Source       | What it reads | Notes |
+|--------------|---------------|-------|
+| `certs`      | Email identities on Certificate Transparency certificates (crt.sh) | Shares the crt.sh download with the subdomain module, so `recon` fetches it once |
+| `wayback`    | The newest archived copy of ~20 contact-type pages (`/contact`, `/about`, `/team`, `/people`, `/privacy`, `security.txt`, ...) | Read from the Wayback Machine, never from the target. Each result's `url` is the snapshot |
+| `duckduckgo` | The dorks below, against DuckDuckGo's HTML endpoint | Runs last and only until `--limit` is reached. DuckDuckGo often answers with a CAPTCHA; that's detected and reported, never treated as "no results" |
+
+Pick sources with `--sources certs,wayback` (default: all three). If everything comes back empty *and* DuckDuckGo was blocked, the command exits with code 2 rather than claiming there are no emails.
+
+**Google dorking.** Automated Google searching isn't viable: plain HTTP requests get a block page, automated queries break Google's terms, and the official Custom Search JSON API is closed to new customers and shuts down on 1 January 2027. So rangus does the parts a browser can't:
+
+1. `rangus emails example.com --show-dorks` prints each dork with a ready-to-click Google link, including Google-only dorks (`intext:`, `intitle:`, `OR` groups, GitHub / Pastebin).
+2. Open the links in your browser and save each results page (Ctrl+S, "Webpage, Complete" or "Single File") into one folder.
+3. `rangus emails example.com --import that-folder/` extracts the addresses (`.html`, `.htm`, `.mhtml`, `.mht`, `.txt`; folders are searched recursively). Pages recognized as Google results are tagged `source=google` with the query as `dork`.
+
+Every source uses the same extractor. It rejoins addresses split by search-term highlighting (`jane@<em>example</em>.com`), decodes HTML entities, undoes simple `[at]`/`[dot]` obfuscation, catches addresses that only appear in `mailto:` links, and keeps only addresses on the target domain or its subdomains. Use `--debug DIR` to save every raw DuckDuckGo page for inspection.
 
 **Subdomains.** Five keyless sources are queried at the same time: crt.sh and CertSpotter (two independent views of the Certificate Transparency logs), HackerTarget's hostsearch (DNS data), subdomain.center (an aggregated dataset) and urlscan.io (hosts seen in public website scans). Wildcard entries are normalized, anything that isn't a hostname under the target is dropped, and the results are merged. Each subdomain is credited to the first source in that order that found it. A source that is down or rate-limited is skipped, and the run only fails if every source fails.
 
@@ -221,13 +238,14 @@ rangus/
 │   │   ├── models.py        # Pydantic models: EmailResult, SubdomainResult, ReconReport
 │   │   └── config.py        # Settings & defaults (delays, proxy, dork templates)
 │   ├── modules/
-│   │   ├── emails.py        # Dork-based email discovery (DuckDuckGo)
+│   │   ├── emails.py        # Email discovery: CT logs, Wayback, DuckDuckGo, saved Google pages
 │   │   ├── recon.py         # Runs several modules into one report (recon + monitor)
 │   │   └── subdomains.py    # Subdomain discovery from 5 keyless sources
 │   └── utils/
 │       ├── domain.py        # Domain normalization & host matching
 │       ├── dorks.py         # Dork templates & query builder
 │       ├── email_extract.py # Email extraction from search-result HTML
+│       ├── saved_pages.py   # Reading browser-saved pages (.html / .mhtml) for --import
 │       ├── http.py          # Shared HTTP client (retries, headers, proxy)
 │       ├── rate_limit.py    # Polite pacing
 │       ├── output.py        # Table / JSON / CSV / plain formatters

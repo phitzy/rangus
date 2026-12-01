@@ -1,5 +1,7 @@
 """Dork templates and query builders for email discovery."""
 
+import urllib.parse
+
 from rangus.core.config import settings
 
 # Default passive dorks for finding emails related to a domain.
@@ -19,6 +21,21 @@ DEFAULT_EMAIL_DORKS = [
     'site:{domain} filetype:pdf "@{domain}"',
     'site:linkedin.com "@{domain}"',
 ]
+
+# Extra dorks for manual Google searching (`rangus emails --show-dorks`).
+# These use Google-only operators, so they're never sent to DuckDuckGo.
+GOOGLE_EMAIL_DORKS = [
+    'intext:"@{domain}" -site:{domain}',
+    'site:{domain} (filetype:pdf OR filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx) "@{domain}"',
+    'site:{domain} intitle:(contact OR team OR staff OR directory OR people)',
+    '(site:github.com OR site:gitlab.com) "@{domain}"',
+    '(site:pastebin.com OR site:trello.com) "@{domain}"',
+]
+
+
+def google_search_url(query: str) -> str:
+    """A google.com search link for `query`, for opening in a browser."""
+    return "https://www.google.com/search?" + urllib.parse.urlencode({"q": query})
 
 
 def build_email_dorks(domain: str, extra: list[str] | None = None) -> list[str]:

@@ -60,7 +60,7 @@ def sources(monkeypatch):
         "api.hackertarget.com": "ht",
     }
 
-    def answer(url, retries=None):
+    def answer(url, retries=None, timeout=None):
         value = state[hosts[httpx.URL(url).host]]
         if isinstance(value, Exception):
             raise value
@@ -318,3 +318,22 @@ def test_http_invalid_json_is_runtime_error(mock_http):
     responses.append(httpx.Response(200, text="<html>overloaded</html>"))
     with pytest.raises(RuntimeError, match="Invalid JSON"):
         http.fetch_json("https://x.test/", retries=1)
+
+
+def test_retry_delay_honours_retry_after_and_backs_off_on_429():
+    req = httpx.Request("GET", "https://x.test/")
+    assert http._retry_delay(1, None) == 1.5  # network error
+    assert http._retry_delay(2, httpx.Response(503, request=req)) == 3.0
+    assert http._retry_delay(1, httpx.Response(429, request=req)) == 5.0
+    asked = httpx.Response(429, headers={"retry-after": "12"}, request=req)
+    assert http._retry_delay(1, asked) == 12.0
+    huge = httpx.Response(429, headers={"retry-after": "3600"}, request=req)
+    assert http._retry_delay(1, huge) == http._MAX_RETRY_AFTER
+
+
+def test_http_error_carries_status(mock_http):
+    _, responses = mock_http
+    responses.append(httpx.Response(404))
+    with pytest.raises(http.HTTPError) as info:
+        http.fetch_text("https://x.test/", retries=1)
+    assert info.value.status == 404

@@ -44,43 +44,78 @@ def _shared_client() -> httpx.Client:
         return _client
 
 
-def _get(url: str, retries: int | None) -> httpx.Response:
+class HTTPError(RuntimeError):
+    """A request failed. `status` is the last HTTP status, or None for network errors."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+_MAX_RETRY_AFTER = 30.0
+
+
+def _retry_delay(attempt: int, resp: httpx.Response | None) -> float:
+    """Seconds to wait before the next attempt: the server's Retry-After if sane, else backoff."""
+    backoff = 1.5 * attempt
+    if resp is None:
+        return backoff
+    if resp.status_code == 429:
+        backoff = 5.0 * attempt  # rate limited: back off harder than for a server error
+    try:
+        asked = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        return backoff
+    return min(max(asked, backoff), _MAX_RETRY_AFTER)
+
+
+def _get(url: str, retries: int | None, timeout: float | None = None) -> httpx.Response:
     """GET `url`, retrying network errors and transient statuses with backoff."""
     attempts = settings.max_retries if retries is None else retries
+    kwargs: dict[str, Any] = {"timeout": timeout} if timeout else {}
     last_exc: Exception | None = None
+    last_status: int | None = None
 
     for attempt in range(1, attempts + 1):
+        retry_resp: httpx.Response | None = None  # a retryable response from this attempt
         try:
-            resp = _shared_client().get(url)
+            resp = _shared_client().get(url, **kwargs)
         except httpx.TransportError as exc:  # includes timeouts
             last_exc = exc
         else:
+            retry_resp = resp
             if resp.status_code not in _RETRY_STATUSES:
                 try:
                     return resp.raise_for_status()
                 except httpx.HTTPStatusError as exc:
-                    raise RuntimeError(f"Request failed: {exc}") from exc
+                    raise HTTPError(f"Request failed: {exc}", resp.status_code) from exc
+            last_status = resp.status_code
             last_exc = httpx.HTTPStatusError(
                 f"Server error '{resp.status_code}'", request=resp.request, response=resp
             )
         if attempt < attempts:
-            time.sleep(1.5 * attempt)
+            time.sleep(_retry_delay(attempt, retry_resp))
 
-    raise RuntimeError(f"Failed after {attempts} attempts: {last_exc}") from last_exc
+    raise HTTPError(f"Failed after {attempts} attempts: {last_exc}", last_status) from last_exc
 
 
-def fetch_json(url: str, retries: int | None = None) -> Any:
+def fetch(url: str, retries: int | None = None, timeout: float | None = None) -> httpx.Response:
+    """GET a URL and return the response (after redirects), with retries."""
+    return _get(url, retries, timeout)
+
+
+def fetch_json(url: str, retries: int | None = None, timeout: float | None = None) -> Any:
     """GET a URL and return parsed JSON, with simple retries on transient errors."""
-    resp = _get(url, retries)
+    resp = _get(url, retries, timeout)
     try:
         return resp.json()
     except ValueError as exc:
-        raise RuntimeError(f"Invalid JSON from {url}") from exc
+        raise HTTPError(f"Invalid JSON from {url}") from exc
 
 
-def fetch_text(url: str, retries: int | None = None) -> str:
+def fetch_text(url: str, retries: int | None = None, timeout: float | None = None) -> str:
     """GET a URL and return text, with simple retries on transient errors."""
-    return _get(url, retries).text
+    return _get(url, retries, timeout).text
 
 
 def post_json(url: str, payload: dict[str, Any]) -> None:

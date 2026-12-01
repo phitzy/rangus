@@ -19,6 +19,7 @@ from rangus.modules import recon as recon_mod
 from rangus.modules import subdomains as subdomains_mod
 from rangus.utils.diff import BaselineError, diff_reports, load_baseline
 from rangus.utils.domain import normalize_domain
+from rangus.utils.dorks import google_search_url
 from rangus.utils.output import (
     OutputFormat,
     print_report_tables,
@@ -182,6 +183,17 @@ def _emit(
         raise typer.Exit(code=1)
 
 
+def _print_google_dorks(domain: str) -> None:
+    """Dorks + ready-to-click Google links on stdout, workflow hint on stderr."""
+    err.print(f"[bold]Google dorks for {domain}[/bold] (open each link in your browser):\n")
+    for i, dork in enumerate(emails_mod.list_dorks(domain, google=True), 1):
+        typer.echo(f"  {i:>2}. {dork}\n      {google_search_url(dork)}")
+    err.print(
+        "\n[dim]Save each results page (Ctrl+S) into one folder, then extract the emails:[/dim]\n"
+        f"  rangus emails {domain} --import <folder>"
+    )
+
+
 # --- Commands ------------------------------------------------------------------------
 
 
@@ -195,47 +207,77 @@ def emails(
     output: Path | None = OutputOpt,
     diff_path: Path | None = DiffOpt,
     show_dorks: bool = typer.Option(
-        False, "--show-dorks", "-s", help="Only print the dorks (no searching)"
+        False,
+        "--show-dorks",
+        "-s",
+        help="Print Google dork links to run in your browser (no searching)",
+    ),
+    import_paths: list[Path] | None = typer.Option(
+        None,
+        "--import",
+        "-i",
+        help=(
+            "Extract emails from search-result pages saved in your browser "
+            "(files or folders; .html/.mhtml). Repeatable. Skips the automatic sources."
+        ),
+    ),
+    sources: str = typer.Option(
+        ",".join(emails_mod.SOURCES),
+        "--sources",
+        help=f"Comma-separated automatic sources to use ({', '.join(emails_mod.SOURCES)})",
     ),
     debug_dir: Path | None = typer.Option(
-        None, "--debug", help="Save each raw search results page to this directory"
+        None, "--debug", help="Save each raw DuckDuckGo results page to this directory"
     ),
     quiet: bool = QuietOpt,
 ) -> None:
-    """Discover emails associated with a domain using passive search dorks. (alias: e, em)"""
+    """Discover emails from CT logs, archived pages, search dorks or saved Google results. (alias: e, em)"""
     domain, fmt, baseline = _prepare(domain, fmt, json_out, None if show_dorks else diff_path)
 
     if show_dorks:
-        err.print(f"[bold]Dorks for {domain}:[/bold]\n")
-        for i, d in enumerate(emails_mod.list_dorks(domain), 1):
-            typer.echo(f"  {i}. {d}")
-        err.print(
-            "\n[dim]Copy any of these into a browser search "
-            "if automated fetching is blocked.[/dim]"
-        )
+        _print_google_dorks(domain)
         return
 
-    err.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
-    if not quiet:
-        err.print("[dim]Source: DuckDuckGo HTML + curated dorks[/dim]\n")
+    if import_paths:
+        err.print(f"[bold cyan]→[/bold cyan] Extracting emails for [bold]{domain}[/bold] "
+                  "from saved pages")
+        try:
+            results = emails_mod.from_saved_pages(
+                domain, import_paths, limit=limit, verbose=not quiet
+            )
+        except (OSError, ValueError) as exc:
+            raise _fail("Error", exc) from None
+    else:
+        chosen = [s.strip().lower() for s in sources.split(",") if s.strip()]
+        unknown = sorted(set(chosen) - set(emails_mod.SOURCES))
+        if unknown or not chosen:
+            raise _fail(
+                "Bad --sources",
+                f"{', '.join(unknown) or 'none given'} (choose from {', '.join(emails_mod.SOURCES)})",
+            )
 
-    try:
-        results = emails_mod.run(
-            domain,
-            limit=limit,
-            max_dorks=max_dorks,
-            verbose=not quiet,
-            debug_dir=debug_dir,
-        )
-    except emails_mod.SearchBlockedError as exc:
-        err.print(f"[bold red]Blocked:[/bold red] {escape(str(exc))}")
-        err.print(
-            "Wait a while before retrying, or run the queries by hand:  "
-            f"rangus emails {domain} --show-dorks"
-        )
-        raise typer.Exit(code=2) from None
-    except Exception as exc:
-        raise _fail("Error", exc) from None
+        err.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
+        if not quiet:
+            err.print(f"[dim]Sources: {', '.join(chosen)}[/dim]\n")
+
+        try:
+            results = emails_mod.run(
+                domain,
+                limit=limit,
+                max_dorks=max_dorks,
+                verbose=not quiet,
+                debug_dir=debug_dir,
+                sources=chosen,
+            )
+        except emails_mod.SearchBlockedError as exc:
+            err.print(f"[bold red]Blocked:[/bold red] {escape(str(exc))}")
+            err.print(
+                "No other source found anything either. Google-dork it by hand instead:  "
+                f"rangus emails {domain} --show-dorks"
+            )
+            raise typer.Exit(code=2) from None
+        except Exception as exc:
+            raise _fail("Error", exc) from None
 
     _emit(
         ReconReport(target=domain, emails=results),

@@ -1,30 +1,41 @@
 """
-Email discovery via passive search dorks.
+Passive email discovery.
 
-Primary approach:
-  - Build high-signal dorks
-  - Query DuckDuckGo HTML (more scraper-friendly than Google for light use)
-  - Detect bot challenges / unexpected pages instead of treating them as "no results"
-  - Extract and filter emails belonging to the target domain
+Automatic sources (no API keys), in the order they are credited:
+  1. certs       – email identities on Certificate Transparency certificates (crt.sh)
+  2. wayback     – archived copies of contact/about/team pages and security.txt
+                   (fetched from the Wayback Machine, never from the target)
+  3. duckduckgo  – search dorks against DuckDuckGo HTML; often blocked by a
+                   CAPTCHA, so it runs last and only if the limit isn't reached
+
+Manual Google dorking: `rangus emails DOMAIN --show-dorks` prints Google links;
+save the result pages in your browser and extract them with `--import`
+(see `from_saved_pages`).
 """
 
 from __future__ import annotations
 
 import urllib.parse
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rich.console import Console
 from rich.markup import escape
 
 from rangus.core.models import EmailResult
+from rangus.modules import subdomains
 from rangus.utils.domain import normalize_domain
-from rangus.utils.dorks import build_email_dorks
+from rangus.utils.dorks import GOOGLE_EMAIL_DORKS, build_email_dorks
 from rangus.utils.email_extract import belongs_to_domain, extract_emails
-from rangus.utils.http import fetch_text
+from rangus.utils.http import HTTPError, fetch, fetch_text
 from rangus.utils.rate_limit import polite_delay
+from rangus.utils.saved_pages import find_pages, google_query, read_page
 
 # Progress goes to stderr so results on stdout can be piped cleanly.
 console = Console(stderr=True)
+
+SOURCES = ("certs", "wayback", "duckduckgo")
 
 
 class SearchBlockedError(RuntimeError):
@@ -34,6 +45,130 @@ class SearchBlockedError(RuntimeError):
 class UnexpectedPageError(RuntimeError):
     """The page does not look like a DuckDuckGo results page."""
 
+
+class _Collector:
+    """Unique emails in first-found order, up to `limit`."""
+
+    def __init__(self, domain: str, limit: int) -> None:
+        self.domain = domain
+        self.limit = limit
+        self.results: list[EmailResult] = []
+        self._seen: set[str] = set()
+
+    @property
+    def full(self) -> bool:
+        return len(self.results) >= self.limit
+
+    def add_from(
+        self, text: str, source: str, dork: str | None = None, url: str | None = None
+    ) -> tuple[int, int, int]:
+        """
+        Extract emails from `text` and keep new ones on the target domain.
+        Returns (found, on_domain, newly_added).
+        """
+        found = extract_emails(text)
+        matching = [e for e in found if belongs_to_domain(e, self.domain)]
+        added = 0
+        for email in matching:
+            if self.full:
+                break
+            if email not in self._seen:
+                self._seen.add(email)
+                self.results.append(EmailResult(email=email, source=source, dork=dork, url=url))
+                added += 1
+        return len(found), len(matching), added
+
+
+# --- Source: certificate transparency ------------------------------------------------
+
+
+# A page source returns (text, url) pairs to extract emails from.
+_Pages = list[tuple[str, str]]
+
+
+def _from_certs(domain: str) -> _Pages:
+    """
+    Email addresses on CT certificates (S/MIME and similar). Reuses the crt.sh
+    download the subdomain module makes, so `recon` fetches it only once.
+    """
+    emails = [i for i in subdomains.crtsh_identities(domain) if "@" in i]
+    return [("\n".join(emails), f"https://crt.sh/?q=%25.{domain}")]
+
+
+# --- Source: Wayback Machine ---------------------------------------------------------
+
+# Pages that most often list addresses. Wayback ignores "www." and trailing
+# slashes when matching, so one form of each is enough.
+WAYBACK_PATHS = (
+    "",
+    "contact",
+    "contact-us",
+    "contactus",
+    "about",
+    "about-us",
+    "team",
+    "our-team",
+    "staff",
+    "people",
+    "leadership",
+    "imprint",
+    "impressum",
+    "privacy",
+    "privacy-policy",
+    "legal",
+    "press",
+    "media",
+    "support",
+    "careers",
+    ".well-known/security.txt",
+    "security.txt",
+)
+_WAYBACK_WORKERS = 3  # archive.org rate-limits (429) bursts of parallel requests
+
+
+def _wayback_snapshot(domain: str, path: str) -> tuple[str, str] | None:
+    """(page text, snapshot URL) of the newest capture, or None if never archived."""
+    # "3" as the timestamp means "closest to the far future", i.e. the newest
+    # capture; "id_" returns the original page without the Wayback toolbar.
+    try:
+        resp = fetch(f"https://web.archive.org/web/3id_/https://{domain}/{path}", retries=3)
+    except HTTPError as exc:
+        if exc.status in (403, 404):  # never archived / excluded from the archive
+            return None
+        raise
+    content_type = resp.headers.get("content-type", "")
+    if content_type and not content_type.startswith(("text/", "application/xhtml")):
+        return None  # e.g. a PDF or image; not parsed
+    return resp.text, str(resp.url)
+
+
+def _from_wayback(domain: str) -> _Pages:
+    """Archived contact-type pages, newest capture of each. Raises if the archive is down."""
+    with ThreadPoolExecutor(max_workers=_WAYBACK_WORKERS) as pool:
+        futures = [pool.submit(_wayback_snapshot, domain, p) for p in WAYBACK_PATHS]
+        pages: _Pages = []
+        errors: list[Exception] = []
+        for future in futures:  # in WAYBACK_PATHS order, so results are stable
+            try:
+                snap = future.result()
+            except Exception as exc:
+                errors.append(exc)
+                continue
+            if snap:
+                pages.append(snap)
+
+    if errors and len(errors) == len(WAYBACK_PATHS):
+        raise RuntimeError(f"Wayback Machine unavailable: {errors[0]}")
+    if errors:
+        # Partial results are still useful, but say what was missed.
+        console.print(
+            f"  [yellow]• Wayback: {len(errors)} of {len(WAYBACK_PATHS)} pages skipped "
+            f"({escape(str(errors[0]))})[/yellow]"
+        )
+    return pages
+
+
+# --- Source: DuckDuckGo --------------------------------------------------------------
 
 # Text that appears on DuckDuckGo's bot-challenge page.
 _BLOCK_MARKERS = (
@@ -56,9 +191,7 @@ def check_page(page: str) -> None:
     """
     lowered = page.lower()
     if any(m in lowered for m in _BLOCK_MARKERS):
-        raise SearchBlockedError(
-            "DuckDuckGo served a bot challenge (rate-limited or blocked)"
-        )
+        raise SearchBlockedError("DuckDuckGo served a bot challenge (rate-limited or blocked)")
     if any(m in lowered for m in _RESULT_MARKERS):
         return
     if any(m in lowered for m in _NO_RESULTS_MARKERS):
@@ -69,8 +202,7 @@ def check_page(page: str) -> None:
 def _search_duckduckgo(query: str) -> str:
     """Fetch DuckDuckGo HTML results for a query. Returns page text."""
     params = urllib.parse.urlencode({"q": query})
-    url = f"https://html.duckduckgo.com/html/?{params}"
-    return fetch_text(url, retries=2)
+    return fetch_text(f"https://html.duckduckgo.com/html/?{params}", retries=2)
 
 
 def _save_debug_page(debug_dir: Path, index: int, dork: str, page: str) -> Path:
@@ -80,104 +212,188 @@ def _save_debug_page(debug_dir: Path, index: int, dork: str, page: str) -> Path:
     return path
 
 
+def _run_duckduckgo(
+    collector: _Collector,
+    max_dorks: int | None,
+    verbose: bool,
+    debug_dir: Path | None,
+) -> None:
+    """
+    Run the dorks until the limit is reached. Raises SearchBlockedError if
+    DuckDuckGo blocks before this source found anything; a later block just
+    stops it early.
+    """
+    dorks = build_email_dorks(collector.domain)
+    if max_dorks is not None:
+        dorks = dorks[:max_dorks]
+    found_before = len(collector.results)
+
+    for i, dork in enumerate(dorks, 1):
+        if collector.full:
+            break
+        if i > 1:
+            polite_delay()  # between requests only, never after the last one
+
+        if verbose:
+            display = dork if len(dork) <= 70 else dork[:67] + "..."
+            console.print(f"    [dim][{i}/{len(dorks)}] {escape(display)}[/dim]")
+
+        try:
+            page = _search_duckduckgo(dork)
+        except Exception as exc:
+            if verbose:
+                console.print(f"      [yellow]request failed: {escape(str(exc))}[/yellow]")
+            continue
+
+        if debug_dir is not None:
+            saved = _save_debug_page(debug_dir, i, dork, page)
+            if verbose:
+                console.print(f"      [dim]saved raw page → {escape(str(saved))}[/dim]")
+
+        try:
+            check_page(page)
+        except SearchBlockedError as exc:
+            # Further queries will almost certainly be blocked too, so stop here.
+            if len(collector.results) == found_before:
+                raise
+            console.print(f"      [yellow]{exc} – stopping DuckDuckGo early[/yellow]")
+            return
+        except UnexpectedPageError as exc:
+            if verbose:
+                console.print(f"      [yellow]{exc} (use --debug to inspect)[/yellow]")
+            continue
+
+        found, matching, added = collector.add_from(page, "duckduckgo", dork=dork)
+        if verbose:
+            style = "green" if added else "dim"
+            console.print(
+                f"      [{style}]found {found}, {matching} on {collector.domain}, "
+                f"+{added} new (total {len(collector.results)})[/{style}]"
+            )
+
+
+# --- Running ---------------------------------------------------------------------------
+
+_PageSource = Callable[[str], _Pages]
+_PAGE_SOURCES: dict[str, tuple[str, _PageSource]] = {
+    "certs": ("Certificate Transparency (crt.sh)", _from_certs),
+    "wayback": ("Wayback Machine archived pages", _from_wayback),
+}
+
+
+def _fetch_pages(name: str, domain: str, verbose: bool) -> _Pages | Exception:
+    label, fn = _PAGE_SOURCES[name]
+    try:
+        return fn(domain)
+    except Exception as exc:
+        if verbose:
+            console.print(f"  [yellow]• {label} failed: {escape(str(exc))}[/yellow]")
+        return exc
+
+
 def run(
     domain: str,
     limit: int = 50,
     max_dorks: int | None = None,
     verbose: bool = True,
     debug_dir: Path | None = None,
+    sources: Iterable[str] = SOURCES,
 ) -> list[EmailResult]:
     """
-    Discover emails related to `domain` using passive search dorks.
+    Discover emails for `domain` from the chosen passive sources.
 
-    Returns a deduplicated list of EmailResult objects.
+    Returns a deduplicated list of EmailResult objects; when two sources find
+    the same address, the earlier one in SOURCES is credited.
 
-    If the search engine blocks the run before anything is found,
-    SearchBlockedError is raised so callers don't report a false "no results".
-    If it blocks after some emails were found, the partial results are returned
-    and a warning is printed.
-
-    When `debug_dir` is set, every raw results page is saved there.
+    Raises SearchBlockedError if nothing was found and DuckDuckGo was blocked
+    (so callers don't report a false "no results"), or RuntimeError if every
+    source failed. `debug_dir` saves each raw DuckDuckGo page.
     """
     domain = normalize_domain(domain)
-
-    dorks = build_email_dorks(domain)
-    if max_dorks is not None:
-        dorks = dorks[:max_dorks]
+    wanted = [s for s in SOURCES if s in set(sources)]
+    if not wanted:
+        raise ValueError(f"no email sources selected (choose from {', '.join(SOURCES)})")
+    collector = _Collector(domain, limit)
+    failures: dict[str, Exception] = {}
 
     if verbose:
-        console.print(f"[bold]Email dorks for {domain}[/bold] ({len(dorks)} queries)")
+        console.print(f"[bold]Email sources for {domain}[/bold]")
 
-    seen: set[str] = set()
-    results: list[EmailResult] = []
-
-    for i, dork in enumerate(dorks, 1):
-        if len(results) >= limit:
-            break
-        if i > 1:
-            # Pause between requests only, never after the last one.
-            polite_delay()
-
-        if verbose:
-            # Truncate long dorks for readability
-            display = dork if len(dork) <= 70 else dork[:67] + "..."
-            console.print(f"  [dim]• [{i}/{len(dorks)}] {escape(display)}[/dim]")
-
-        try:
-            page = _search_duckduckgo(dork)
-        except Exception as exc:
-            if verbose:
-                console.print(f"    [yellow]request failed: {escape(str(exc))}[/yellow]")
+    # certs and wayback hit different hosts and are mostly waiting, so fetch them
+    # together; results are then added in the fixed SOURCES order.
+    page_sources = [s for s in wanted if s in _PAGE_SOURCES]
+    if verbose:
+        for name in page_sources:
+            console.print(f"  [dim]• Querying {_PAGE_SOURCES[name][0]} ...[/dim]")
+    with ThreadPoolExecutor(max_workers=max(1, len(page_sources))) as pool:
+        futures = {n: pool.submit(_fetch_pages, n, domain, verbose) for n in page_sources}
+    for name in page_sources:
+        outcome = futures[name].result()
+        if isinstance(outcome, Exception):
+            failures[name] = outcome
             continue
-
-        if debug_dir is not None:
-            saved = _save_debug_page(debug_dir, i, dork, page)
-            if verbose:
-                console.print(f"    [dim]saved raw page → {escape(str(saved))}[/dim]")
-
-        try:
-            check_page(page)
-        except SearchBlockedError as exc:
-            # Further queries will almost certainly be blocked too, so stop here.
-            if not results:
-                raise
+        added = sum(collector.add_from(text, name, url=url)[2] for text, url in outcome)
+        if verbose:
             console.print(
-                f"    [bold yellow]{exc} – stopping early with "
-                f"{len(results)} email(s) found so far[/bold yellow]"
+                f"  [green]• {_PAGE_SOURCES[name][0]} → +{added} new "
+                f"(from {len(outcome)} page(s))[/green]"
             )
-            break
-        except UnexpectedPageError as exc:
-            if verbose:
-                console.print(f"    [yellow]{exc} (use --debug to inspect)[/yellow]")
-            continue
 
-        emails = extract_emails(page)
-        matching = [e for e in emails if belongs_to_domain(e, domain)]
-        new_count = 0
-        for email in matching:
-            if email in seen:
-                continue
-
-            seen.add(email)
-            results.append(EmailResult(email=email, source="duckduckgo", dork=dork))
-            new_count += 1
-            if len(results) >= limit:
-                break
-
+    if "duckduckgo" in wanted and not collector.full:
         if verbose:
-            summary = (
-                f"found {len(emails)}, {len(matching)} on {domain}, "
-                f"+{new_count} new (total {len(results)})"
-            )
-            style = "green" if new_count else "dim"
-            console.print(f"    [{style}]{summary}[/{style}]")
+            console.print("  [dim]• DuckDuckGo dorks ...[/dim]")
+        try:
+            _run_duckduckgo(collector, max_dorks, verbose, debug_dir)
+        except SearchBlockedError as exc:
+            failures["duckduckgo"] = exc
+            console.print(f"  [yellow]• DuckDuckGo: {escape(str(exc))}[/yellow]")
+
+    if not collector.results:
+        blocked = failures.get("duckduckgo")
+        if isinstance(blocked, SearchBlockedError):
+            raise blocked
+        if len(failures) == len(wanted):
+            raise RuntimeError("all email sources failed: " + "; ".join(
+                f"{name}: {exc}" for name, exc in failures.items()
+            ))
 
     if verbose:
-        console.print(f"[dim]Finished with {len(results)} unique emails[/dim]\n")
+        console.print(f"[dim]Finished with {len(collector.results)} unique emails[/dim]\n")
+    return collector.results
 
-    return results
+
+def from_saved_pages(
+    domain: str, paths: Iterable[Path], limit: int = 1000, verbose: bool = True
+) -> list[EmailResult]:
+    """
+    Extract emails from result pages saved in a browser (manual Google dorking).
+
+    Pages whose title shows they are Google results get source "google" and
+    the search query as `dork`; anything else gets source "import".
+    Raises FileNotFoundError for a path that doesn't exist.
+    """
+    domain = normalize_domain(domain)
+    files = find_pages(paths)
+    if not files:
+        raise FileNotFoundError("no saved pages found (.html, .htm, .mhtml, .mht, .txt)")
+
+    collector = _Collector(domain, limit)
+    for path in files:
+        page = read_page(path)
+        query = google_query(page)
+        found, matching, added = collector.add_from(
+            page, "google" if query else "import", dork=query, url=str(path)
+        )
+        if verbose:
+            style = "green" if added else "dim"
+            label = f"{path.name}" + (f"  [{query}]" if query else "")
+            console.print(
+                f"  [{style}]• {escape(label)}: found {found}, {matching} on {domain}, "
+                f"+{added} new[/{style}]"
+            )
+    return collector.results
 
 
-def list_dorks(domain: str) -> list[str]:
-    """Return the dork list without executing any searches."""
-    return build_email_dorks(normalize_domain(domain))
+def list_dorks(domain: str, google: bool = False) -> list[str]:
+    """Return the dork list without executing any searches (plus Google-only ones if asked)."""
+    return build_email_dorks(normalize_domain(domain), GOOGLE_EMAIL_DORKS if google else None)
