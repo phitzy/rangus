@@ -1,7 +1,7 @@
 """Tests for --diff mode. No network."""
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from typer.testing import CliRunner
@@ -24,7 +24,7 @@ def mails(*addrs):
     return [EmailResult(email=a, source="duckduckgo") for a in addrs]
 
 
-OLD_TIME = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+OLD_TIME = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 
 
 def baseline_file(tmp_path, **kwargs):

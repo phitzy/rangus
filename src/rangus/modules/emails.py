@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import urllib.parse
 from pathlib import Path
-from typing import Optional
 
 from rich.console import Console
+from rich.markup import escape
 
 from rangus.core.models import EmailResult
+from rangus.utils.domain import normalize_domain
 from rangus.utils.dorks import build_email_dorks
-from rangus.utils.email_extract import extract_emails, belongs_to_domain
+from rangus.utils.email_extract import belongs_to_domain, extract_emails
 from rangus.utils.http import fetch_text
 from rangus.utils.rate_limit import polite_delay
 
@@ -82,9 +83,9 @@ def _save_debug_page(debug_dir: Path, index: int, dork: str, page: str) -> Path:
 def run(
     domain: str,
     limit: int = 50,
-    max_dorks: Optional[int] = None,
+    max_dorks: int | None = None,
     verbose: bool = True,
-    debug_dir: Optional[Path] = None,
+    debug_dir: Path | None = None,
 ) -> list[EmailResult]:
     """
     Discover emails related to `domain` using passive search dorks.
@@ -98,12 +99,10 @@ def run(
 
     When `debug_dir` is set, every raw results page is saved there.
     """
-    domain = domain.lower().strip()
-    if not domain or "." not in domain:
-        raise ValueError(f"Invalid domain: {domain}")
+    domain = normalize_domain(domain)
 
     dorks = build_email_dorks(domain)
-    if max_dorks:
+    if max_dorks is not None:
         dorks = dorks[:max_dorks]
 
     if verbose:
@@ -115,24 +114,26 @@ def run(
     for i, dork in enumerate(dorks, 1):
         if len(results) >= limit:
             break
+        if i > 1:
+            # Pause between requests only, never after the last one.
+            polite_delay()
 
         if verbose:
             # Truncate long dorks for readability
             display = dork if len(dork) <= 70 else dork[:67] + "..."
-            console.print(f"  [dim]• [{i}/{len(dorks)}] {display}[/dim]")
+            console.print(f"  [dim]• [{i}/{len(dorks)}] {escape(display)}[/dim]")
 
         try:
             page = _search_duckduckgo(dork)
         except Exception as exc:
             if verbose:
-                console.print(f"    [yellow]request failed: {exc}[/yellow]")
-            polite_delay()
+                console.print(f"    [yellow]request failed: {escape(str(exc))}[/yellow]")
             continue
 
         if debug_dir is not None:
             saved = _save_debug_page(debug_dir, i, dork, page)
             if verbose:
-                console.print(f"    [dim]saved raw page → {saved}[/dim]")
+                console.print(f"    [dim]saved raw page → {escape(str(saved))}[/dim]")
 
         try:
             check_page(page)
@@ -148,7 +149,6 @@ def run(
         except UnexpectedPageError as exc:
             if verbose:
                 console.print(f"    [yellow]{exc} (use --debug to inspect)[/yellow]")
-            polite_delay()
             continue
 
         emails = extract_emails(page)
@@ -159,14 +159,7 @@ def run(
                 continue
 
             seen.add(email)
-            results.append(
-                EmailResult(
-                    email=email,
-                    source="duckduckgo",
-                    dork=dork,
-                    url=None,
-                )
-            )
+            results.append(EmailResult(email=email, source="duckduckgo", dork=dork))
             new_count += 1
             if len(results) >= limit:
                 break
@@ -179,8 +172,6 @@ def run(
             style = "green" if new_count else "dim"
             console.print(f"    [{style}]{summary}[/{style}]")
 
-        polite_delay()
-
     if verbose:
         console.print(f"[dim]Finished with {len(results)} unique emails[/dim]\n")
 
@@ -189,4 +180,4 @@ def run(
 
 def list_dorks(domain: str) -> list[str]:
     """Return the dork list without executing any searches."""
-    return build_email_dorks(domain)
+    return build_email_dorks(normalize_domain(domain))

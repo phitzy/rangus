@@ -124,7 +124,9 @@ def render(report: ReconReport, fmt: OutputFormat) -> str:
 def write_report(report: ReconReport, path: str | Path, fmt: OutputFormat) -> None:
     """Write a report to disk. A `table` format is saved as JSON."""
     file_fmt = OutputFormat.json if fmt is OutputFormat.table else fmt
-    Path(path).write_text(render(report, file_fmt), encoding="utf-8")
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(render(report, file_fmt), encoding="utf-8")
 
 
 def print_report_tables(report: ReconReport, new_only: bool = False) -> None:

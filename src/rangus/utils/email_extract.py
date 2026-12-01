@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 import re
 
+from rangus.utils.domain import in_domain
+
 # Practical email regex for OSINT – prioritizes reducing false positives
 # while still catching common real addresses.
 EMAIL_RE = re.compile(
@@ -50,16 +52,6 @@ def clean_html(text: str) -> str:
     return text
 
 
-def _normalize(candidate: str) -> str | None:
-    e = candidate.lower().rstrip(".,;:()[]<>\"'")
-    if e.count("@") != 1:
-        return None
-    local, domain = e.split("@", 1)
-    if not local or not domain or "." not in domain:
-        return None
-    return e
-
-
 def extract_emails(text: str) -> list[str]:
     """
     Return unique email addresses found in text or HTML (lowercase, in order found).
@@ -74,14 +66,10 @@ def extract_emails(text: str) -> list[str]:
     candidates = EMAIL_RE.findall(clean_html(text))
     candidates += EMAIL_RE.findall(html.unescape(text))
 
-    seen: set[str] = set()
-    result: list[str] = []
-    for c in candidates:
-        e = _normalize(c)
-        if e and e not in seen:
-            seen.add(e)
-            result.append(e)
-    return result
+    # EMAIL_RE already guarantees one "@", a non-empty local part and a dotted
+    # domain ending in letters, so lowercasing is the only normalization needed.
+    # dict.fromkeys dedupes while keeping first-seen order.
+    return list(dict.fromkeys(c.lower() for c in candidates))
 
 
 def belongs_to_domain(email: str, domain: str) -> bool:
@@ -89,9 +77,6 @@ def belongs_to_domain(email: str, domain: str) -> bool:
     Return True if the email's domain matches the target
     (exact or subdomain of the target).
     """
-    email = email.lower()
-    domain = domain.lower()
     if "@" not in email:
         return False
-    host = email.split("@", 1)[1]
-    return host == domain or host.endswith("." + domain)
+    return in_domain(email.rsplit("@", 1)[1].lower(), domain.lower())

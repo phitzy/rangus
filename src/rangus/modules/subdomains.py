@@ -11,93 +11,90 @@ Results are deduplicated across sources.
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 from rich.console import Console
+from rich.markup import escape
 
 from rangus.core.models import SubdomainResult
+from rangus.utils.domain import in_domain, is_hostname, normalize_domain
 from rangus.utils.http import fetch_json, fetch_text
 
 # Progress goes to stderr so results on stdout can be piped cleanly.
 console = Console(stderr=True)
 
+_SPLIT_RE = re.compile(r"[\s,]+")
+
+
+class SourceError(RuntimeError):
+    """A source could not be queried (as opposed to returning no names)."""
+
 
 def _normalize_name(name: str) -> str:
     """Clean a single hostname."""
-    name = name.strip().lower()
-    if name.startswith("*."):
-        name = name[2:]
-    name = name.rstrip(".")
-    return name
+    return name.strip().lower().removeprefix("*.").rstrip(".")
 
 
 def _is_valid_subdomain(name: str, domain: str) -> bool:
-    """Return True if the name belongs to the target domain."""
-    if not name or " " in name or name.startswith("."):
-        return False
-    return name == domain or name.endswith("." + domain)
+    """Return True if the name is a hostname belonging to the target domain."""
+    return is_hostname(name) and in_domain(name, domain)
 
 
-def _from_crtsh(domain: str, verbose: bool = False) -> list[str]:
+def _collect(raw_names: Iterable[str], domain: str) -> set[str]:
+    """Normalize raw names and keep those that belong to `domain`."""
+    names = (_normalize_name(n) for n in raw_names)
+    return {n for n in names if _is_valid_subdomain(n, domain)}
+
+
+def _from_crtsh(domain: str) -> set[str]:
     """Query crt.sh Certificate Transparency logs."""
-    url = f"https://crt.sh/?q=%.{domain}&output=json"
-    if verbose:
-        console.print("  [dim]• Querying crt.sh ...[/dim]")
-    try:
-        data = fetch_json(url, retries=3)
-    except Exception as exc:
-        if verbose:
-            console.print(f"  [yellow]• crt.sh failed: {exc}[/yellow]")
-        return []
-
+    data = fetch_json(f"https://crt.sh/?q=%.{domain}&output=json", retries=3)
     if not isinstance(data, list):
-        if verbose:
-            console.print("  [yellow]• crt.sh returned no usable data[/yellow]")
-        return []
+        raise SourceError("returned no usable data")
 
-    names: set[str] = set()
-    for entry in data:
-        raw = entry.get("name_value") or ""
-        for part in re.split(r"[\n\s,]+", raw):
-            name = _normalize_name(part)
-            if name and _is_valid_subdomain(name, domain):
-                names.add(name)
+    def raw_names() -> Iterable[str]:
+        for entry in data:
+            raw = entry.get("name_value") if isinstance(entry, dict) else None
+            if isinstance(raw, str):
+                yield from _SPLIT_RE.split(raw)
 
-    if verbose:
-        console.print(f"  [green]• crt.sh → {len(names)} names[/green]")
-    return sorted(names)
+    return _collect(raw_names(), domain)
 
 
-def _from_hackertarget(domain: str, verbose: bool = False) -> list[str]:
-    """Query HackerTarget hostsearch."""
-    url = f"https://api.hackertarget.com/hostsearch/?q={domain}"
-    if verbose:
-        console.print("  [dim]• Querying HackerTarget ...[/dim]")
+def _from_hackertarget(domain: str) -> set[str]:
+    """Query HackerTarget hostsearch (one `host,ip` per line)."""
+    text = fetch_text(f"https://api.hackertarget.com/hostsearch/?q={domain}", retries=2)
+
+    # Errors are a single plain message with no comma. Only that first line is
+    # checked, so a host such as errors.example.com isn't mistaken for one.
+    first = text.lstrip().split("\n", 1)[0].lower()
+    if "," not in first and first.startswith(("error", "api count exceeded")):
+        raise SourceError("rate-limited or error")
+
+    return _collect(
+        (line.split(",", 1)[0] for line in text.splitlines() if "," in line), domain
+    )
+
+
+# Fixed order: when two sources find the same name, the earlier one is credited.
+_SOURCES: tuple[tuple[str, str, Callable[[str], set[str]]], ...] = (
+    ("crt.sh", "crt.sh", _from_crtsh),
+    ("hackertarget", "HackerTarget", _from_hackertarget),
+)
+
+
+def _query(label: str, fn: Callable[[str], set[str]], domain: str, verbose: bool) -> set[str] | None:
+    """Run one source; return its names, or None if it failed."""
     try:
-        text = fetch_text(url, retries=2)
+        names = fn(domain)
     except Exception as exc:
         if verbose:
-            console.print(f"  [yellow]• HackerTarget failed: {exc}[/yellow]")
-        return []
-
-    if "error" in text.lower() or "api count exceeded" in text.lower():
-        if verbose:
-            console.print("  [yellow]• HackerTarget rate-limited or error[/yellow]")
-        return []
-
-    names: set[str] = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or "," not in line:
-            continue
-        host = line.split(",", 1)[0]
-        name = _normalize_name(host)
-        if name and _is_valid_subdomain(name, domain):
-            names.add(name)
-
+            console.print(f"  [yellow]• {label} failed: {escape(str(exc))}[/yellow]")
+        return None
     if verbose:
-        console.print(f"  [green]• HackerTarget → {len(names)} names[/green]")
-    return sorted(names)
+        console.print(f"  [green]• {label} → {len(names)} names[/green]")
+    return names
 
 
 def run(domain: str, verbose: bool = True) -> list[SubdomainResult]:
@@ -105,43 +102,34 @@ def run(domain: str, verbose: bool = True) -> list[SubdomainResult]:
     Discover subdomains of `domain` using multiple passive sources.
 
     Returns a deduplicated, sorted list of SubdomainResult objects.
+    Raises RuntimeError if every source failed, so callers can tell an outage
+    apart from a domain that genuinely has no known subdomains.
     """
-    domain = domain.lower().strip()
-    if not domain or "." not in domain:
-        raise ValueError(f"Invalid domain: {domain}")
+    domain = normalize_domain(domain)
 
     if verbose:
         console.print(f"[bold]Subdomain sources for {domain}[/bold]")
+        for _, label, _fn in _SOURCES:
+            console.print(f"  [dim]• Querying {label} ...[/dim]")
 
-    source_results: dict[str, list[str]] = {}
+    # Sources are independent hosts, so query them concurrently.
+    with ThreadPoolExecutor(max_workers=len(_SOURCES)) as pool:
+        futures = [
+            (source, pool.submit(_query, label, fn, domain, verbose))
+            for source, label, fn in _SOURCES
+        ]
+        source_results = [(source, future.result()) for source, future in futures]
 
-    # Run sequentially when verbose so the user can follow progress cleanly.
-    # Parallel is fine when quiet.
-    if verbose:
-        source_results["crt.sh"] = _from_crtsh(domain, verbose=True)
-        source_results["hackertarget"] = _from_hackertarget(domain, verbose=True)
-    else:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {
-                pool.submit(_from_crtsh, domain, False): "crt.sh",
-                pool.submit(_from_hackertarget, domain, False): "hackertarget",
-            }
-            for future in as_completed(futures):
-                source = futures[future]
-                try:
-                    source_results[source] = future.result()
-                except Exception:
-                    source_results[source] = []
+    if all(names is None for _, names in source_results):
+        raise RuntimeError("all subdomain sources failed (down or rate-limited)")
 
     seen: dict[str, str] = {}
-    for source, names in source_results.items():
-        for name in names:
-            if name not in seen:
-                seen[name] = source
+    for source, names in source_results:
+        for name in names or ():
+            seen.setdefault(name, source)
 
     results = [
-        SubdomainResult(subdomain=name, source=source)
-        for name, source in sorted(seen.items())
+        SubdomainResult(subdomain=name, source=source) for name, source in sorted(seen.items())
     ]
 
     if verbose:

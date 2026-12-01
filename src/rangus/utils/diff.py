@@ -11,7 +11,7 @@ full current results as the baseline for the next run.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +21,15 @@ from pydantic import ValidationError
 from rangus.core.models import EmailResult, ReconReport, SubdomainResult
 
 SECTIONS = ("subdomains", "emails")
+
+
+def _diff_section[T](
+    old_items: Sequence[T], cur_items: Sequence[T], key: Callable[[T], str]
+) -> tuple[list[T], list[str]]:
+    """Return (current items whose key is new, sorted keys that disappeared)."""
+    old = {key(x) for x in old_items}
+    cur = {key(x) for x in cur_items}
+    return [x for x in cur_items if key(x) not in old], sorted(old - cur)
 
 
 class BaselineError(ValueError):
@@ -81,13 +90,15 @@ def load_baseline(path: str | Path, target: str) -> ReconReport | None:
     if not p.exists():
         return None
     try:
-        report = ReconReport.model_validate_json(p.read_text(encoding="utf-8"))
+        text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BaselineError(f"cannot read {p}: {exc}") from exc
+    try:
+        report = ReconReport.model_validate_json(text)
     except (ValidationError, ValueError) as exc:
         raise BaselineError(f"{p} is not a rangus JSON report: {exc}") from exc
-    if report.target.lower() != target.lower():
-        raise BaselineError(
-            f"{p} is a report for {report.target}, not {target}"
-        )
+    if report.target.strip().lower().rstrip(".") != target.strip().lower().rstrip("."):
+        raise BaselineError(f"{p} is a report for {report.target}, not {target}")
     return report
 
 
@@ -102,21 +113,20 @@ def diff_reports(
     Only the given `sections` are compared, so a `subdomains` run doesn't
     report every saved email as gone. With no baseline, everything is new.
     """
-    secs = tuple(s for s in SECTIONS if s in set(sections))
-    result = ReportDiff(
-        baseline_at=baseline.generated_at if baseline else None, sections=secs
-    )
+    wanted = set(sections)
+    secs = tuple(s for s in SECTIONS if s in wanted)
+    result = ReportDiff(baseline_at=baseline.generated_at if baseline else None, sections=secs)
 
     if "subdomains" in secs:
-        old = {s.subdomain for s in baseline.subdomains} if baseline else set()
-        cur = {s.subdomain for s in current.subdomains}
-        result.new_subdomains = [s for s in current.subdomains if s.subdomain not in old]
-        result.removed_subdomains = sorted(old - cur)
+        result.new_subdomains, result.removed_subdomains = _diff_section(
+            baseline.subdomains if baseline else [],
+            current.subdomains,
+            lambda s: s.subdomain,
+        )
 
     if "emails" in secs:
-        old = {e.email for e in baseline.emails} if baseline else set()
-        cur = {e.email for e in current.emails}
-        result.new_emails = [e for e in current.emails if e.email not in old]
-        result.removed_emails = sorted(old - cur)
+        result.new_emails, result.removed_emails = _diff_section(
+            baseline.emails if baseline else [], current.emails, lambda e: e.email
+        )
 
     return result

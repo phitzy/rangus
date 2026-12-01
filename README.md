@@ -27,6 +27,7 @@ Most recon tools either:
 | Full recon      | Both modules in one run, one report                                  | Working  |
 | Output formats  | Terminal table, JSON, CSV, plain (one result per line)               | Working  |
 | Diff mode       | Show only what's new since an earlier report (monitoring)            | Working  |
+| Monitor         | Scheduled multi-target recon from a TOML config, optional webhook    | Working  |
 | Rate limiting   | Randomized polite delay between search requests                      | Working  |
 | Proxy support   | Optional HTTP proxy via `Settings.proxy`                             | Config only (no CLI flag yet) |
 
@@ -42,7 +43,7 @@ cd rangus
 pip install -e .            # or: pip install -e ".[dev]" for tests and linters
 ```
 
-Requires Python 3.10+.
+Requires Python 3.12+.
 
 ---
 
@@ -60,7 +61,28 @@ rangus subdomains example.com
 
 # Everything, saved as a JSON report
 rangus recon example.com -o report.json
+
+# Check rangus's version
+rangus --version
 ```
+
+### Short names and flags
+
+Each command has short aliases, and the most common options have one-letter flags:
+
+| Command      | Aliases    |     | Option          | Short |
+|--------------|------------|-----|-----------------|-------|
+| `recon`      | `r`        |     | `--json`        | `-j`  |
+| `subdomains` | `s`, `sub` |     | `--diff`        | `-d`  |
+| `emails`     | `e`, `em`  |     | `--max-dorks`   | `-n`  |
+| `monitor`    | `m`        |     | `--show-dorks`  | `-s`  |
+
+```bash
+rangus s example.com -j -d state.json -o state.json
+rangus e example.com -s
+```
+
+Domains are normalized, so `Example.com.`, `https://example.com/about` and `example.com` all mean the same target.
 
 ### Output formats
 
@@ -106,14 +128,62 @@ A few details:
 - In `recon`, if a module fails or is blocked, its results from the baseline are carried over into the saved report (with a note). That way the next run doesn't report them all as new again.
 - "Gone" can mean a host really disappeared, or that a source was down or rate-limited on this run. Treat it as a hint, not a fact.
 - A `--diff` file for a different target, or one that isn't a rangus JSON report, is rejected with exit code 1.
+- If every subdomain source fails, `subdomains` exits with code 1 instead of saving an empty baseline (in `recon`, the previous subdomains are carried over).
+
+### Scheduled monitoring with `rangus monitor`
+
+`rangus monitor` runs recon over a list of targets from a TOML file and shows **only what's new** for each one. Every target keeps its own baseline in `state_dir`.
+
+```bash
+rangus monitor rangus.toml --init   # write a commented starter config
+rangus monitor rangus.toml          # run every target once
+```
+
+```toml
+[defaults]
+modules   = ["subdomains"]     # "subdomains" and/or "emails" (emails get blocked faster)
+state_dir = "~/.rangus/state"  # relative paths are resolved against the config's folder
+webhook   = ""                 # optional Discord / Slack webhook URL
+limit     = 40
+max_dorks = 3
+
+[[target]]
+domain = "example.com"
+
+[[target]]
+domain    = "example.org"
+modules   = ["subdomains", "emails"]   # any [defaults] key except state_dir can be overridden
+webhook   = "https://discord.com/api/webhooks/..."
+```
+
+- New results go to stdout in any `--format` (`plain` for piping, `json` gives one report per target), and the per-target summaries go to stderr.
+- A target that fails (a source is down, or its state file is broken) is reported but doesn't stop the other targets. A module that failed keeps its previous results, so an outage never makes everything look new on the next run.
+- **Webhook:** posts a short message when a target has new results. The first run posts a single "started monitoring" message instead of listing everything.
+- `--exit-code` exits with `3` when something new was found, for scripts that act on changes.
+- Unknown keys in the config (typos like `limt`) are rejected, not ignored.
+
+**Scheduling** is left to the OS, so rangus never needs to keep a process running in the background:
+
+```bash
+# cron: every 6 hours
+0 */6 * * * rangus monitor ~/rangus.toml -f plain -q >> ~/rangus-new.txt
+
+# Windows Task Scheduler: every 6 hours
+schtasks /create /sc hourly /mo 6 /tn rangus /tr "rangus monitor C:
+angus
+angus.toml -q"
+```
+
+You can also use `--every 6h` (also `30m`, `1d`, or plain seconds; minimum 60s) to keep it running in the foreground. The config is re-read before each run, so you can add targets without restarting.
 
 ### Exit codes
 
 | Code | Meaning                                                         |
 |------|-----------------------------------------------------------------|
 | 0    | Success (including "no results")                                |
-| 1    | Error (e.g. invalid domain) or bad `--diff` file                |
+| 1    | Error (e.g. invalid domain, every subdomain source down, `-o` not writable) or bad `--diff` file |
 | 2    | `emails`: the search engine blocked the run before any results  |
+| 3    | `monitor --exit-code`: something new was found                  |
 
 ---
 
@@ -144,14 +214,17 @@ rangus/
 ├── src/rangus/
 │   ├── __init__.py
 │   ├── __main__.py          # python -m rangus
-│   ├── cli.py               # Typer CLI: emails / subdomains / recon
+│   ├── cli.py               # Typer CLI: emails / subdomains / recon / monitor
+│   ├── monitor.py           # TOML config, per-target baselines, webhook
 │   ├── core/
 │   │   ├── models.py        # Pydantic models: EmailResult, SubdomainResult, ReconReport
 │   │   └── config.py        # Settings & defaults (delays, proxy, dork templates)
 │   ├── modules/
 │   │   ├── emails.py        # Dork-based email discovery (DuckDuckGo)
+│   │   ├── recon.py         # Runs several modules into one report (recon + monitor)
 │   │   └── subdomains.py    # crt.sh + HackerTarget subdomain discovery
 │   └── utils/
+│       ├── domain.py        # Domain normalization & host matching
 │       ├── dorks.py         # Dork templates & query builder
 │       ├── email_extract.py # Email extraction from search-result HTML
 │       ├── http.py          # Shared HTTP client (retries, headers, proxy)

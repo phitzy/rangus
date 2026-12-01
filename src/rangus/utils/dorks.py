@@ -2,7 +2,6 @@
 
 from rangus.core.config import settings
 
-
 # Default passive dorks for finding emails related to a domain.
 #
 # These target DuckDuckGo, which supports `site:`, `filetype:` and quoted

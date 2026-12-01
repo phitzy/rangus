@@ -1,4 +1,4 @@
-from .models import EmailResult, SubdomainResult, ReconReport
 from .config import settings
+from .models import EmailResult, ReconReport, SubdomainResult
 
-__all__ = ["EmailResult", "SubdomainResult", "ReconReport", "settings"]
+__all__ = ["EmailResult", "ReconReport", "SubdomainResult", "settings"]
