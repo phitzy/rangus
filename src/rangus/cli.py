@@ -32,6 +32,8 @@ app = typer.Typer(
     help="Passive recon tool – email discovery + supporting OSINT (DNSDumpster-adjacent).",
     add_completion=False,
     no_args_is_help=True,
+    # Subcommands inherit this, so `rangus s -h` works too.
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 
 # Status, progress and errors go to stderr; results go to stdout.

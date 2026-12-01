@@ -241,6 +241,13 @@ def test_recon_alias_with_short_flags(world, tmp_path):
     assert json.loads(result.stdout)["subdomains"][0]["subdomain"] == "a.example.com"
 
 
+@pytest.mark.parametrize("args", [["-h"], ["recon", "-h"], ["s", "-h"], ["monitor", "-h"]])
+def test_short_help_flag(args):
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+
+
 def test_aliases_are_hidden_from_help():
     result = runner.invoke(app, ["--help"])
     assert "monitor" in result.stdout
