@@ -193,6 +193,9 @@ def test_monitor_init_and_missing_config(tmp_path):
 
 def test_monitor_config_defaults_to_rangus_toml(world, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    # The starter config uses ~/.rangus/state; keep that inside tmp_path.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert runner.invoke(app, ["monitor", "--init"]).exit_code == 0
     assert (tmp_path / "rangus.toml").exists()
     world["subs"] = {"example.com": ["a.example.com"]}

@@ -23,7 +23,7 @@ Most recon tools either:
 | Area            | What it does                                                         | Status   |
 |-----------------|----------------------------------------------------------------------|----------|
 | Emails          | Curated dorks against DuckDuckGo HTML, with bot-challenge detection  | Working  |
-| Subdomains      | Certificate Transparency (crt.sh) + HackerTarget, merged and deduped | Working  |
+| Subdomains      | 5 keyless sources (crt.sh, CertSpotter, HackerTarget, subdomain.center, urlscan.io), queried in parallel and deduped | Working  |
 | Full recon      | Both modules in one run, one report                                  | Working  |
 | Output formats  | Terminal table, JSON, CSV, plain (one result per line)               | Working  |
 | Diff mode       | Show only what's new since an earlier report (monitoring)            | Working  |
@@ -31,7 +31,7 @@ Most recon tools either:
 | Rate limiting   | Randomized polite delay between search requests                      | Working  |
 | Proxy support   | Optional HTTP proxy via `Settings.proxy`                             | Config only (no CLI flag yet) |
 
-**Planned:** more keyless passive sources (Wayback Machine, AlienVault OTX, CertSpotter), optional API-key sources, source URLs for each email, first/last-seen dates for subdomains, and CLI flags for proxy and delay settings.
+**Planned:** a `dns` module (live/stale hosts, mail security records), Wayback Machine URLs, optional API-key sources (e.g. AlienVault OTX), source URLs for each email, first/last-seen dates for subdomains, and CLI flags for proxy and delay settings.
 
 ---
 
@@ -192,7 +192,7 @@ You can also use `--every 6h` (also `30m`, `1d`, or plain seconds; minimum 60s) 
 
 **Emails.** `rangus` builds a short list of dorks (`site:example.com "@example.com"`, `site:example.com filetype:pdf ...`, and so on) and sends them to DuckDuckGo's HTML endpoint with a randomized 2–5 second delay between queries. DuckDuckGo is used instead of Google because it tolerates light automated use better. Each page is checked for a bot challenge first. If the run is blocked before finding anything, it stops and says so instead of reporting a false "no results". Emails are pulled out of the HTML (handling search-term highlighting, HTML entities and simple `[at]`/`[dot]` obfuscation) and kept only if they belong to the target domain or its subdomains. Use `--debug DIR` to save every raw results page for inspection.
 
-**Subdomains.** crt.sh (Certificate Transparency logs) and HackerTarget's hostsearch are queried, wildcard entries are normalized, names outside the target are dropped, and the results are merged.
+**Subdomains.** Five keyless sources are queried at the same time: crt.sh and CertSpotter (two independent views of the Certificate Transparency logs), HackerTarget's hostsearch (DNS data), subdomain.center (an aggregated dataset) and urlscan.io (hosts seen in public website scans). Wildcard entries are normalized, anything that isn't a hostname under the target is dropped, and the results are merged. Each subdomain is credited to the first source in that order that found it. A source that is down or rate-limited is skipped, and the run only fails if every source fails.
 
 Custom dork templates can be set in `rangus.core.config.Settings.dork_templates`.
 
@@ -223,7 +223,7 @@ rangus/
 │   ├── modules/
 │   │   ├── emails.py        # Dork-based email discovery (DuckDuckGo)
 │   │   ├── recon.py         # Runs several modules into one report (recon + monitor)
-│   │   └── subdomains.py    # crt.sh + HackerTarget subdomain discovery
+│   │   └── subdomains.py    # Subdomain discovery from 5 keyless sources
 │   └── utils/
 │       ├── domain.py        # Domain normalization & host matching
 │       ├── dorks.py         # Dork templates & query builder
