@@ -45,18 +45,28 @@ def test_in_domain():
 
 @pytest.fixture
 def sources(monkeypatch):
-    """Stub the HTTP layer for both subdomain sources."""
-    state = {"crt": [], "ht": ""}
+    """
+    Stub the HTTP layer per subdomain source. A value may be data, an
+    exception to raise, or a callable taking the URL. Sources a test doesn't
+    set are "down", so tests only need to set the sources they care about.
+    """
+    down = RuntimeError("not stubbed")
+    state = {"crt": [], "ht": "", "certspotter": down, "center": down, "urlscan": down}
+    hosts = {
+        "crt.sh": "crt",
+        "api.certspotter.com": "certspotter",
+        "api.subdomain.center": "center",
+        "urlscan.io": "urlscan",
+        "api.hackertarget.com": "ht",
+    }
 
-    def fake_json(url, retries=None):
-        if isinstance(state["crt"], Exception):
-            raise state["crt"]
-        return state["crt"]
+    def answer(url, retries=None):
+        value = state[hosts[httpx.URL(url).host]]
+        if isinstance(value, Exception):
+            raise value
+        return value(url) if callable(value) else value
 
-    def fake_text(url, retries=None):
-        if isinstance(state["ht"], Exception):
-            raise state["ht"]
-        return state["ht"]
+    fake_json = fake_text = answer
 
     monkeypatch.setattr(subdomains_mod, "fetch_json", fake_json)
     monkeypatch.setattr(subdomains_mod, "fetch_text", fake_text)
@@ -101,6 +111,59 @@ def test_one_source_down_still_returns_the_other(sources):
     assert [r.subdomain for r in subdomains_mod.run("example.com", verbose=False)] == [
         "www.example.com"
     ]
+
+
+def test_all_five_sources_are_merged_with_fixed_credit(sources):
+    sources["crt"] = [{"name_value": "a.example.com"}]
+    sources["certspotter"] = [{"id": "1", "dns_names": ["a.example.com", "b.example.com"]}]
+    sources["ht"] = "c.example.com,1.2.3.4"
+    sources["center"] = ["d.example.com", "evil.com", 5]
+    sources["urlscan"] = {
+        "results": [
+            {"task": {"domain": "e.example.com"}, "page": {"domain": "cdn.other.net"}},
+            "junk",
+        ]
+    }
+    results = subdomains_mod.run("example.com", verbose=True)
+    assert [(r.subdomain, r.source) for r in results] == [
+        ("a.example.com", "crt.sh"),
+        ("b.example.com", "certspotter"),
+        ("c.example.com", "hackertarget"),
+        ("d.example.com", "subdomain.center"),
+        ("e.example.com", "urlscan"),
+    ]
+
+
+def test_certspotter_pages_until_short_page_and_caps_requests(sources):
+    seen_urls = []
+
+    def pages(url):
+        seen_urls.append(url)
+        n = len(seen_urls)
+        return [{"id": f"{n}{i}", "dns_names": [f"h{n}-{i}.example.com"]} for i in range(100)]
+
+    sources["certspotter"] = pages
+    names = subdomains_mod._from_certspotter("example.com")
+    assert len(seen_urls) == subdomains_mod._CERTSPOTTER_MAX_PAGES  # full pages: stops at cap
+    assert "after=199" in seen_urls[1]
+    assert len(names) == 100 * subdomains_mod._CERTSPOTTER_MAX_PAGES
+
+    seen_urls.clear()
+    sources["certspotter"] = lambda url: seen_urls.append(url) or [{"id": "9", "dns_names": []}]
+    subdomains_mod._from_certspotter("example.com")
+    assert len(seen_urls) == 1  # a short page is the last one
+
+
+@pytest.mark.parametrize("key, bad", [("certspotter", {"x": 1}), ("center", {}), ("urlscan", [])])
+def test_new_sources_reject_unexpected_shapes(sources, key, bad):
+    sources[key] = bad
+    fn = {
+        "certspotter": subdomains_mod._from_certspotter,
+        "center": subdomains_mod._from_subdomain_center,
+        "urlscan": subdomains_mod._from_urlscan,
+    }[key]
+    with pytest.raises(subdomains_mod.SourceError):
+        fn("example.com")
 
 
 def test_cli_subdomains_all_sources_down_keeps_baseline(sources, tmp_path):

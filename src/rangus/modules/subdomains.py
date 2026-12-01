@@ -1,16 +1,21 @@
 """
 Passive subdomain discovery.
 
-Sources (no API keys required):
-  1. Certificate Transparency via crt.sh
-  2. HackerTarget hostsearch (free, lightweight)
+Sources (no API keys required), queried concurrently:
+  1. crt.sh            – Certificate Transparency logs
+  2. CertSpotter       – Certificate Transparency (independent of crt.sh)
+  3. HackerTarget      – hostsearch (DNS data)
+  4. subdomain.center  – aggregated subdomain dataset
+  5. urlscan.io        – hosts seen in public website scans
 
-Results are deduplicated across sources.
+A source that is down or rate-limited is skipped; results are deduplicated
+across the rest.
 """
 
 from __future__ import annotations
 
 import re
+import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -77,11 +82,74 @@ def _from_hackertarget(domain: str) -> set[str]:
     )
 
 
+# CertSpotter allows only a few anonymous requests per hour; each page is one.
+_CERTSPOTTER_MAX_PAGES = 3
+
+
+def _from_certspotter(domain: str) -> set[str]:
+    """Query CertSpotter's CT issuances API (paged by the last issuance id)."""
+    base = (
+        "https://api.certspotter.com/v1/issuances?"
+        + urllib.parse.urlencode(
+            {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
+        )
+    )
+    names: set[str] = set()
+    after = ""
+    for _ in range(_CERTSPOTTER_MAX_PAGES):
+        data = fetch_json(base + (f"&after={after}" if after else ""), retries=1)
+        if not isinstance(data, list):
+            raise SourceError("returned no usable data")
+        entries = [e for e in data if isinstance(e, dict)]
+        names |= _collect(
+            (n for e in entries for n in e.get("dns_names") or () if isinstance(n, str)),
+            domain,
+        )
+        if len(data) < 100 or not entries:  # a short page is the last one
+            break
+        after = str(entries[-1].get("id", ""))
+        if not after:
+            break
+    return names
+
+
+def _from_subdomain_center(domain: str) -> set[str]:
+    """Query subdomain.center (a JSON list of hostnames)."""
+    data = fetch_json(f"https://api.subdomain.center/?domain={domain}", retries=2)
+    if not isinstance(data, list):
+        raise SourceError("returned no usable data")
+    return _collect((n for n in data if isinstance(n, str)), domain)
+
+
+def _from_urlscan(domain: str) -> set[str]:
+    """Query urlscan.io search for public scans of the domain and its subdomains."""
+    data = fetch_json(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100", retries=2)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise SourceError("returned no usable data")
+
+    def raw_names() -> Iterable[str]:
+        # Results also include other sites that merely link to the target;
+        # _collect() drops those.
+        for result in data["results"]:
+            if not isinstance(result, dict):
+                continue
+            for section in ("task", "page"):
+                host = (result.get(section) or {}).get("domain")
+                if isinstance(host, str):
+                    yield host
+
+    return _collect(raw_names(), domain)
+
+
 # Fixed order: when two sources find the same name, the earlier one is credited.
 _SOURCES: tuple[tuple[str, str, Callable[[str], set[str]]], ...] = (
     ("crt.sh", "crt.sh", _from_crtsh),
+    ("certspotter", "CertSpotter", _from_certspotter),
     ("hackertarget", "HackerTarget", _from_hackertarget),
+    ("subdomain.center", "subdomain.center", _from_subdomain_center),
+    ("urlscan", "urlscan.io", _from_urlscan),
 )
+SOURCE_LABELS = tuple(label for _, label, _fn in _SOURCES)
 
 
 def _query(label: str, fn: Callable[[str], set[str]], domain: str, verbose: bool) -> set[str] | None:

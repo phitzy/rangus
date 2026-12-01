@@ -29,7 +29,7 @@ from rangus.utils.output import console as out
 
 app = typer.Typer(
     name="rangus",
-    help="Passive recon tool – email discovery + supporting OSINT (DNSDumpster-adjacent).",
+    help="Passive recon tool - email discovery + supporting OSINT (DNSDumpster-adjacent).",
     add_completion=False,
     no_args_is_help=True,
     # Subcommands inherit this, so `rangus s -h` works too.
@@ -53,7 +53,7 @@ def main(
         False, "--version", "-V", callback=_version, is_eager=True, help="Show the version."
     ),
 ) -> None:
-    """Passive recon tool – email discovery + supporting OSINT."""
+    """Passive recon tool - email discovery + supporting OSINT."""
 
 
 # --- Shared options ----------------------------------------------------------------
@@ -257,12 +257,12 @@ def subdomains(
     diff_path: Path | None = DiffOpt,
     quiet: bool = QuietOpt,
 ) -> None:
-    """Passive subdomain discovery (crt.sh + HackerTarget). (alias: s, sub)"""
+    """Passive subdomain discovery from keyless sources (CT logs, DNS data, scans). (alias: s, sub)"""
     domain, fmt, baseline = _prepare(domain, fmt, json_out, diff_path)
 
     err.print(f"[bold cyan]→[/bold cyan] Passive subdomain discovery for [bold]{domain}[/bold]")
     if not quiet:
-        err.print("[dim]Sources: crt.sh + HackerTarget[/dim]\n")
+        err.print(f"[dim]Sources: {' + '.join(subdomains_mod.SOURCE_LABELS)}[/dim]\n")
 
     try:
         results = subdomains_mod.run(domain, verbose=not quiet)
