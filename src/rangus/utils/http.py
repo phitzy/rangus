@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import re
 import threading
 import time
 from typing import Any
@@ -44,11 +45,22 @@ def _shared_client() -> httpx.Client:
         return _client
 
 
+# Query parameters that may carry credentials; masked in every error message.
+_SECRET_PARAM_RE = re.compile(
+    r"([?&](?:api_?key|apikey|key|token|access_token)=)[^&\s'\"]+", re.IGNORECASE
+)
+
+
+def redact(text: str) -> str:
+    """Mask credential-looking query parameters (e.g. ?api_key=...) in `text`."""
+    return _SECRET_PARAM_RE.sub(r"\g<1>***", text)
+
+
 class HTTPError(RuntimeError):
     """A request failed. `status` is the last HTTP status, or None for network errors."""
 
     def __init__(self, message: str, status: int | None = None) -> None:
-        super().__init__(message)
+        super().__init__(redact(message))
         self.status = status
 
 
@@ -69,10 +81,17 @@ def _retry_delay(attempt: int, resp: httpx.Response | None) -> float:
     return min(max(asked, backoff), _MAX_RETRY_AFTER)
 
 
-def _get(url: str, retries: int | None, timeout: float | None = None) -> httpx.Response:
+def _get(
+    url: str,
+    retries: int | None,
+    timeout: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
     """GET `url`, retrying network errors and transient statuses with backoff."""
     attempts = settings.max_retries if retries is None else retries
     kwargs: dict[str, Any] = {"timeout": timeout} if timeout else {}
+    if headers:
+        kwargs["headers"] = headers  # merged with the client's default headers
     last_exc: Exception | None = None
     last_status: int | None = None
 
@@ -99,23 +118,38 @@ def _get(url: str, retries: int | None, timeout: float | None = None) -> httpx.R
     raise HTTPError(f"Failed after {attempts} attempts: {last_exc}", last_status) from last_exc
 
 
-def fetch(url: str, retries: int | None = None, timeout: float | None = None) -> httpx.Response:
+def fetch(
+    url: str,
+    retries: int | None = None,
+    timeout: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
     """GET a URL and return the response (after redirects), with retries."""
-    return _get(url, retries, timeout)
+    return _get(url, retries, timeout, headers)
 
 
-def fetch_json(url: str, retries: int | None = None, timeout: float | None = None) -> Any:
+def fetch_json(
+    url: str,
+    retries: int | None = None,
+    timeout: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
     """GET a URL and return parsed JSON, with simple retries on transient errors."""
-    resp = _get(url, retries, timeout)
+    resp = _get(url, retries, timeout, headers)
     try:
         return resp.json()
     except ValueError as exc:
         raise HTTPError(f"Invalid JSON from {url}") from exc
 
 
-def fetch_text(url: str, retries: int | None = None, timeout: float | None = None) -> str:
+def fetch_text(
+    url: str,
+    retries: int | None = None,
+    timeout: float | None = None,
+    headers: dict[str, str] | None = None,
+) -> str:
     """GET a URL and return text, with simple retries on transient errors."""
-    return _get(url, retries, timeout).text
+    return _get(url, retries, timeout, headers).text
 
 
 def post_json(url: str, payload: dict[str, Any]) -> None:

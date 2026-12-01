@@ -23,15 +23,16 @@ Most recon tools either:
 | Area            | What it does                                                         | Status   |
 |-----------------|----------------------------------------------------------------------|----------|
 | Emails          | CT-log identities + Wayback-archived contact pages + DuckDuckGo dorks; manual Google dorking via `--show-dorks` / `--import` | Working  |
-| Subdomains      | 5 keyless sources (crt.sh, CertSpotter, HackerTarget, subdomain.center, urlscan.io), queried in parallel and deduped | Working  |
+| Subdomains      | 5 keyless sources (crt.sh, CertSpotter, HackerTarget, subdomain.center, urlscan.io) + 4 optional keyed ones, queried in parallel and deduped | Working  |
 | Full recon      | Both modules in one run, one report                                  | Working  |
 | Output formats  | Terminal table, JSON, CSV, plain (one result per line)               | Working  |
 | Diff mode       | Show only what's new since an earlier report (monitoring)            | Working  |
 | Monitor         | Scheduled multi-target recon from a TOML config, optional webhook    | Working  |
 | Rate limiting   | Randomized polite delay between search requests                      | Working  |
+| API keys        | Optional extra sources (VirusTotal, SecurityTrails, Chaos, OTX, Hunter.io, urlscan.io); keys kept in the OS credential store | Working  |
 | Proxy support   | Optional HTTP proxy via `Settings.proxy`                             | Config only (no CLI flag yet) |
 
-**Planned:** a `dns` module (live/stale hosts, mail security records), Wayback Machine URLs, optional API-key sources (e.g. AlienVault OTX), source URLs for each email, first/last-seen dates for subdomains, and CLI flags for proxy and delay settings.
+**Planned:** a `dns` module (live/stale hosts, mail security records), Wayback Machine URLs, first/last-seen dates for subdomains, and CLI flags for proxy and delay settings.
 
 ---
 
@@ -178,6 +179,41 @@ angus.toml -q"
 
 You can also use `--every 6h` (also `30m`, `1d`, or plain seconds; minimum 60s) to keep it running in the foreground. The config is re-read before each run, so you can add targets without restarting.
 
+### Optional API keys
+
+Everything works without keys. Adding a key switches on an extra source; sources without a key are skipped automatically (and listed as such in the progress output).
+
+| Service          | Adds                          | Free tier (as of writing) |
+|------------------|-------------------------------|---------------------------|
+| `virustotal`     | Subdomains                    | Yes, 4 requests/min       |
+| `securitytrails` | Subdomains                    | Limited                   |
+| `chaos`          | Subdomains (ProjectDiscovery) | Yes                       |
+| `otx`            | Subdomains (passive DNS)      | Yes                       |
+| `urlscan`        | Higher urlscan.io rate limits | Yes (works without a key too) |
+| `hunter`         | Emails (Hunter.io)            | Yes, 10 results per search |
+
+```bash
+rangus keys list                  # what's configured, where it comes from (masked), sign-up links
+rangus keys set virustotal        # prompts for the key; input is hidden
+rangus keys delete virustotal
+```
+
+**How keys are kept safe:**
+- `rangus keys set` stores the key in your **OS credential store** (Windows Credential Manager, macOS Keychain, Secret Service on Linux), encrypted for your user account. It never writes keys to a plain file.
+- Keys are never accepted as command-line arguments, where they would end up in shell history and process lists. Use the hidden prompt, or `--stdin` from a script: `vault read ... | rangus keys set chaos --stdin`.
+- Keys are sent in request headers, not URLs, and anything key-like in an error message (`?api_key=...`) is masked before it's printed or saved in a report.
+- Keys are only ever shown masked (`••••abcd`).
+
+**Other ways to provide a key** (looked up in this order; the first one found wins):
+1. An environment variable, `RANGUS_<SERVICE>_KEY` (for example `RANGUS_VIRUSTOTAL_KEY`). Good for CI and servers without a credential store.
+2. The `[keys]` table of a `monitor` config, for that run only. Use `"env:VARIABLE"` to read the key from the environment, so the secret stays out of the file:
+   ```toml
+   [keys]
+   virustotal = "env:VT_API_KEY"
+   ```
+   A plain-text key also works there, but then anyone who can read the file can read the key.
+3. The OS credential store (`rangus keys set`).
+
 ### Exit codes
 
 | Code | Meaning                                                         |
@@ -209,7 +245,7 @@ Pick sources with `--sources certs,wayback` (default: all three). If everything 
 
 Every source uses the same extractor. It rejoins addresses split by search-term highlighting (`jane@<em>example</em>.com`), decodes HTML entities, undoes simple `[at]`/`[dot]` obfuscation, catches addresses that only appear in `mailto:` links, and keeps only addresses on the target domain or its subdomains. Use `--debug DIR` to save every raw DuckDuckGo page for inspection.
 
-**Subdomains.** Five keyless sources are queried at the same time: crt.sh and CertSpotter (two independent views of the Certificate Transparency logs), HackerTarget's hostsearch (DNS data), subdomain.center (an aggregated dataset) and urlscan.io (hosts seen in public website scans). Wildcard entries are normalized, anything that isn't a hostname under the target is dropped, and the results are merged. Each subdomain is credited to the first source in that order that found it. A source that is down or rate-limited is skipped, and the run only fails if every source fails.
+**Subdomains.** Five keyless sources are queried at the same time: crt.sh and CertSpotter (two independent views of the Certificate Transparency logs), HackerTarget's hostsearch (DNS data), subdomain.center (an aggregated dataset) and urlscan.io (hosts seen in public website scans). Wildcard entries are normalized, anything that isn't a hostname under the target is dropped, and the results are merged. Each subdomain is credited to the first source in that order that found it. Sources with an API key configured (VirusTotal, SecurityTrails, Chaos, AlienVault OTX; see *Optional API keys*) run alongside them and are credited after the keyless ones. A source that is down or rate-limited is skipped, and the run only fails if every source fails.
 
 Custom dork templates can be set in `rangus.core.config.Settings.dork_templates`.
 
@@ -236,11 +272,12 @@ rangus/
 │   ├── monitor.py           # TOML config, per-target baselines, webhook
 │   ├── core/
 │   │   ├── models.py        # Pydantic models: EmailResult, SubdomainResult, ReconReport
-│   │   └── config.py        # Settings & defaults (delays, proxy, dork templates)
+│   │   ├── config.py        # Settings & defaults (delays, proxy, dork templates)
+│   │   └── keys.py          # Optional API keys: OS credential store, env vars, config
 │   ├── modules/
 │   │   ├── emails.py        # Email discovery: CT logs, Wayback, DuckDuckGo, saved Google pages
 │   │   ├── recon.py         # Runs several modules into one report (recon + monitor)
-│   │   └── subdomains.py    # Subdomain discovery from 5 keyless sources
+│   │   └── subdomains.py    # Subdomain discovery: 5 keyless + 4 optional keyed sources
 │   └── utils/
 │       ├── domain.py        # Domain normalization & host matching
 │       ├── dorks.py         # Dork templates & query builder

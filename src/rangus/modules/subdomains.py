@@ -2,11 +2,11 @@
 Passive subdomain discovery.
 
 Sources (no API keys required), queried concurrently:
-  1. crt.sh            – Certificate Transparency logs
-  2. CertSpotter       – Certificate Transparency (independent of crt.sh)
-  3. HackerTarget      – hostsearch (DNS data)
-  4. subdomain.center  – aggregated subdomain dataset
-  5. urlscan.io        – hosts seen in public website scans
+  1. crt.sh            - Certificate Transparency logs
+  2. CertSpotter       - Certificate Transparency (independent of crt.sh)
+  3. HackerTarget      - hostsearch (DNS data)
+  4. subdomain.center  - aggregated subdomain dataset
+  5. urlscan.io        - hosts seen in public website scans
 
 A source that is down or rate-limited is skipped; results are deduplicated
 across the rest.
@@ -20,10 +20,12 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from rich.console import Console
 from rich.markup import escape
 
+from rangus.core import keys
 from rangus.core.models import SubdomainResult
 from rangus.utils.domain import in_domain, is_hostname, normalize_domain
 from rangus.utils.http import fetch_json, fetch_text
@@ -151,7 +153,13 @@ def _from_subdomain_center(domain: str) -> set[str]:
 
 def _from_urlscan(domain: str) -> set[str]:
     """Query urlscan.io search for public scans of the domain and its subdomains."""
-    data = fetch_json(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100", retries=2)
+    # Works anonymously; an optional key only raises the rate limits.
+    key = keys.get_key("urlscan")
+    data = fetch_json(
+        f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100",
+        retries=2,
+        headers={"API-Key": key} if key else None,
+    )
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise SourceError("returned no usable data")
 
@@ -169,15 +177,127 @@ def _from_urlscan(domain: str) -> set[str]:
     return _collect(raw_names(), domain)
 
 
+# --- Sources that need an API key (skipped when none is configured) -----------------
+
+
+def _key(service: str) -> str:
+    key = keys.get_key(service)
+    if not key:  # only reachable if the key vanished between selection and use
+        raise SourceError(f"no API key (rangus keys set {service})")
+    return key
+
+
+def _labels_to_hosts(labels: Iterable[object], domain: str) -> Iterable[str]:
+    """APIs that return bare labels ("www") as well as full names; make them full names."""
+    for label in labels:
+        if isinstance(label, str) and label.strip():
+            name = label.strip().rstrip(".").lower()
+            yield name if in_domain(name, domain) else f"{name}.{domain}"
+
+
+# VirusTotal's free tier allows 4 requests a minute; each page is one.
+_VIRUSTOTAL_MAX_PAGES = 3
+
+
+def _from_virustotal(domain: str) -> set[str]:
+    """VirusTotal v3 domain relationship `subdomains` (cursor-paged via links.next)."""
+    headers = {"x-apikey": _key("virustotal")}
+    url: str | None = f"https://www.virustotal.com/api/v3/domains/{domain}/subdomains?limit=40"
+    names: set[str] = set()
+    for _ in range(_VIRUSTOTAL_MAX_PAGES):
+        if not url:
+            break
+        data = fetch_json(url, retries=1, headers=headers)
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise SourceError("returned no usable data")
+        names |= _collect(
+            (o["id"] for o in data["data"] if isinstance(o, dict) and isinstance(o.get("id"), str)),
+            domain,
+        )
+        links = data.get("links")
+        next_url = links.get("next") if isinstance(links, dict) else None
+        url = next_url if isinstance(next_url, str) else None
+    return names
+
+
+def _from_securitytrails(domain: str) -> set[str]:
+    """SecurityTrails subdomain list (returned as labels without the domain)."""
+    data = fetch_json(
+        f"https://api.securitytrails.com/v1/domain/{domain}/subdomains"
+        "?children_only=false&include_inactive=true",
+        retries=2,
+        headers={"APIKEY": _key("securitytrails")},
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("subdomains"), list):
+        raise SourceError("returned no usable data")
+    return _collect(_labels_to_hosts(data["subdomains"], domain), domain)
+
+
+def _from_chaos(domain: str) -> set[str]:
+    """ProjectDiscovery Chaos dataset (returned as labels without the domain)."""
+    data = fetch_json(
+        f"https://dns.projectdiscovery.io/dns/{domain}/subdomains",
+        retries=2,
+        headers={"Authorization": _key("chaos")},
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("subdomains"), list):
+        raise SourceError("returned no usable data")
+    return _collect(_labels_to_hosts(data["subdomains"], domain), domain)
+
+
+def _from_otx(domain: str) -> set[str]:
+    """AlienVault OTX passive DNS for the domain."""
+    data = fetch_json(
+        f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns",
+        retries=2,
+        headers={"X-OTX-API-KEY": _key("otx")},
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("passive_dns"), list):
+        raise SourceError("returned no usable data")
+    return _collect(
+        (
+            r["hostname"]
+            for r in data["passive_dns"]
+            if isinstance(r, dict) and isinstance(r.get("hostname"), str)
+        ),
+        domain,
+    )
+
+
+@dataclass(frozen=True)
+class _Source:
+    name: str  # stored in results as SubdomainResult.source
+    label: str  # shown in progress output
+    fn: Callable[[str], set[str]]
+    key: str | None = None  # keys.SERVICES name this source requires, if any
+
+
 # Fixed order: when two sources find the same name, the earlier one is credited.
-_SOURCES: tuple[tuple[str, str, Callable[[str], set[str]]], ...] = (
-    ("crt.sh", "crt.sh", _from_crtsh),
-    ("certspotter", "CertSpotter", _from_certspotter),
-    ("hackertarget", "HackerTarget", _from_hackertarget),
-    ("subdomain.center", "subdomain.center", _from_subdomain_center),
-    ("urlscan", "urlscan.io", _from_urlscan),
+_SOURCES: tuple[_Source, ...] = (
+    _Source("crt.sh", "crt.sh", _from_crtsh),
+    _Source("certspotter", "CertSpotter", _from_certspotter),
+    _Source("hackertarget", "HackerTarget", _from_hackertarget),
+    _Source("subdomain.center", "subdomain.center", _from_subdomain_center),
+    _Source("urlscan", "urlscan.io", _from_urlscan),
+    _Source("virustotal", "VirusTotal", _from_virustotal, key="virustotal"),
+    _Source("securitytrails", "SecurityTrails", _from_securitytrails, key="securitytrails"),
+    _Source("chaos", "Chaos", _from_chaos, key="chaos"),
+    _Source("otx", "AlienVault OTX", _from_otx, key="otx"),
 )
-SOURCE_LABELS = tuple(label for _, label, _fn in _SOURCES)
+
+
+def active_sources() -> tuple[list[_Source], list[_Source]]:
+    """(sources that will run, keyed sources skipped because no key is configured)."""
+    active: list[_Source] = []
+    skipped: list[_Source] = []
+    for s in _SOURCES:
+        (active if s.key is None or keys.get_key(s.key) else skipped).append(s)
+    return active, skipped
+
+
+def source_labels() -> list[str]:
+    """Labels of the sources a run would use right now."""
+    return [s.label for s in active_sources()[0]]
 
 
 def _query(label: str, fn: Callable[[str], set[str]], domain: str, verbose: bool) -> set[str] | None:
@@ -202,19 +322,22 @@ def run(domain: str, verbose: bool = True) -> list[SubdomainResult]:
     apart from a domain that genuinely has no known subdomains.
     """
     domain = normalize_domain(domain)
+    sources, skipped = active_sources()
 
     if verbose:
         console.print(f"[bold]Subdomain sources for {domain}[/bold]")
-        for _, label, _fn in _SOURCES:
-            console.print(f"  [dim]• Querying {label} ...[/dim]")
+        for s in sources:
+            console.print(f"  [dim]• Querying {s.label} ...[/dim]")
+        if skipped:
+            console.print(
+                f"  [dim]• No API key for: {', '.join(s.label for s in skipped)} "
+                "(optional – see: rangus keys list)[/dim]"
+            )
 
     # Sources are independent hosts, so query them concurrently.
-    with ThreadPoolExecutor(max_workers=len(_SOURCES)) as pool:
-        futures = [
-            (source, pool.submit(_query, label, fn, domain, verbose))
-            for source, label, fn in _SOURCES
-        ]
-        source_results = [(source, future.result()) for source, future in futures]
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        futures = [(s.name, pool.submit(_query, s.label, s.fn, domain, verbose)) for s in sources]
+        source_results = [(name, future.result()) for name, future in futures]
 
     if all(names is None for _, names in source_results):
         raise RuntimeError("all subdomain sources failed (down or rate-limited)")
