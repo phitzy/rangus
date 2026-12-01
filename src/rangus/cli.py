@@ -1,5 +1,6 @@
 """CLI entrypoint for rangus."""
 
+from pathlib import Path
 from typing import Optional
 import typer
 from rich.console import Console
@@ -25,6 +26,9 @@ def emails(
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON to file"),
     show_dorks: bool = typer.Option(False, "--show-dorks", help="Only print the dorks (no searching)"),
+    debug_dir: Optional[Path] = typer.Option(
+        None, "--debug", help="Save each raw search results page to this directory"
+    ),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Less progress output"),
 ) -> None:
     """Discover emails associated with a domain using passive search dorks."""
@@ -46,7 +50,15 @@ def emails(
             limit=limit,
             max_dorks=max_dorks,
             verbose=not quiet,
+            debug_dir=debug_dir,
         )
+    except emails_mod.SearchBlockedError as exc:
+        console.print(f"[bold red]Blocked:[/bold red] {exc}")
+        console.print(
+            "Wait a while before retrying, or run the queries by hand:  "
+            f"rangus emails {domain} --show-dorks"
+        )
+        raise typer.Exit(code=2)
     except Exception as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)

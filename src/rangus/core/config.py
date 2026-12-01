@@ -24,14 +24,9 @@ class Settings:
 
     # Email discovery
     max_dork_results: int = 50
-    dork_templates: list[str] = field(default_factory=lambda: [
-        'site:{domain} "@{domain}"',
-        'site:{domain} ("email" OR "e-mail" OR "contact") "@{domain}"',
-        '"{domain}" "@{domain}" (contact OR email OR "e-mail")',
-        'site:{domain} filetype:pdf "@{domain}"',
-        'site:{domain} (filetype:xls OR filetype:xlsx OR filetype:csv) "@{domain}"',
-        'intext:"@{domain}" (contact OR email OR employee OR staff)',
-    ])
+    # Custom dork templates ({domain} is substituted). Leave empty to use
+    # rangus.utils.dorks.DEFAULT_EMAIL_DORKS.
+    dork_templates: list[str] = field(default_factory=list)
 
 
 settings = Settings()

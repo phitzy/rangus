@@ -4,12 +4,14 @@ Email discovery via passive search dorks.
 Primary approach:
   - Build high-signal dorks
   - Query DuckDuckGo HTML (more scraper-friendly than Google for light use)
+  - Detect bot challenges / unexpected pages instead of treating them as "no results"
   - Extract and filter emails belonging to the target domain
 """
 
 from __future__ import annotations
 
 import urllib.parse
+from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
@@ -23,6 +25,45 @@ from rangus.utils.rate_limit import polite_delay
 console = Console()
 
 
+class SearchBlockedError(RuntimeError):
+    """The search engine served a bot challenge instead of results."""
+
+
+class UnexpectedPageError(RuntimeError):
+    """The page does not look like a DuckDuckGo results page."""
+
+
+# Text that appears on DuckDuckGo's bot-challenge page.
+_BLOCK_MARKERS = (
+    "anomaly-modal",
+    "bots use duckduckgo",
+    "challenge-form",
+    "anomaly.js",
+)
+# Text that appears on a normal results page (with or without hits).
+_RESULT_MARKERS = ("result__snippet", "result__body", "result__a")
+_NO_RESULTS_MARKERS = ("no-results", "no results.")
+
+
+def check_page(page: str) -> None:
+    """
+    Raise if `page` is not a usable DuckDuckGo results page.
+
+    SearchBlockedError    – bot challenge / rate limiting
+    UnexpectedPageError   – no results markup and no "no results" message
+    """
+    lowered = page.lower()
+    if any(m in lowered for m in _BLOCK_MARKERS):
+        raise SearchBlockedError(
+            "DuckDuckGo served a bot challenge (rate-limited or blocked)"
+        )
+    if any(m in lowered for m in _RESULT_MARKERS):
+        return
+    if any(m in lowered for m in _NO_RESULTS_MARKERS):
+        return
+    raise UnexpectedPageError("Unexpected page layout – no search results found on the page")
+
+
 def _search_duckduckgo(query: str) -> str:
     """Fetch DuckDuckGo HTML results for a query. Returns page text."""
     params = urllib.parse.urlencode({"q": query})
@@ -30,16 +71,31 @@ def _search_duckduckgo(query: str) -> str:
     return fetch_text(url, retries=2)
 
 
+def _save_debug_page(debug_dir: Path, index: int, dork: str, page: str) -> Path:
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    path = debug_dir / f"dork_{index:02d}.html"
+    path.write_text(f"<!-- dork: {dork} -->\n{page}", encoding="utf-8")
+    return path
+
+
 def run(
     domain: str,
     limit: int = 50,
     max_dorks: Optional[int] = None,
     verbose: bool = True,
+    debug_dir: Optional[Path] = None,
 ) -> list[EmailResult]:
     """
     Discover emails related to `domain` using passive search dorks.
 
     Returns a deduplicated list of EmailResult objects.
+
+    If the search engine blocks the run before anything is found,
+    SearchBlockedError is raised so callers don't report a false "no results".
+    If it blocks after some emails were found, the partial results are returned
+    and a warning is printed.
+
+    When `debug_dir` is set, every raw results page is saved there.
     """
     domain = domain.lower().strip()
     if not domain or "." not in domain:
@@ -68,16 +124,37 @@ def run(
             page = _search_duckduckgo(dork)
         except Exception as exc:
             if verbose:
-                console.print(f"    [yellow]failed: {exc}[/yellow]")
+                console.print(f"    [yellow]request failed: {exc}[/yellow]")
+            polite_delay()
+            continue
+
+        if debug_dir is not None:
+            saved = _save_debug_page(debug_dir, i, dork, page)
+            if verbose:
+                console.print(f"    [dim]saved raw page → {saved}[/dim]")
+
+        try:
+            check_page(page)
+        except SearchBlockedError as exc:
+            # Further queries will almost certainly be blocked too, so stop here.
+            if not results:
+                raise
+            console.print(
+                f"    [bold yellow]{exc} – stopping early with "
+                f"{len(results)} email(s) found so far[/bold yellow]"
+            )
+            break
+        except UnexpectedPageError as exc:
+            if verbose:
+                console.print(f"    [yellow]{exc} (use --debug to inspect)[/yellow]")
             polite_delay()
             continue
 
         emails = extract_emails(page)
+        matching = [e for e in emails if belongs_to_domain(e, domain)]
         new_count = 0
-        for email in emails:
+        for email in matching:
             if email in seen:
-                continue
-            if not belongs_to_domain(email, domain):
                 continue
 
             seen.add(email)
@@ -94,10 +171,12 @@ def run(
                 break
 
         if verbose:
-            if new_count:
-                console.print(f"    [green]+{new_count} email(s)[/green]  (total {len(results)})")
-            else:
-                console.print("    [dim]no new emails[/dim]")
+            summary = (
+                f"found {len(emails)}, {len(matching)} on {domain}, "
+                f"+{new_count} new (total {len(results)})"
+            )
+            style = "green" if new_count else "dim"
+            console.print(f"    [{style}]{summary}[/{style}]")
 
         polite_delay()
 
