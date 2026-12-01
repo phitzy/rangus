@@ -1,11 +1,13 @@
 """
 Passive email discovery.
 
-Automatic sources (no API keys), in the order they are credited:
+Automatic sources, in the order they are credited:
   1. certs       – email identities on Certificate Transparency certificates (crt.sh)
   2. wayback     – archived copies of contact/about/team pages and security.txt
                    (fetched from the Wayback Machine, never from the target)
-  3. duckduckgo  – search dorks against DuckDuckGo HTML; often blocked by a
+  3. hunter      – Hunter.io Domain Search; only runs if an API key is set
+                   (`rangus keys set hunter`)
+  4. duckduckgo  – search dorks against DuckDuckGo HTML; often blocked by a
                    CAPTCHA, so it runs last and only if the limit isn't reached
 
 Manual Google dorking: `rangus emails DOMAIN --show-dorks` prints Google links;
@@ -23,19 +25,20 @@ from pathlib import Path
 from rich.console import Console
 from rich.markup import escape
 
+from rangus.core import keys
 from rangus.core.models import EmailResult
 from rangus.modules import subdomains
 from rangus.utils.domain import normalize_domain
 from rangus.utils.dorks import GOOGLE_EMAIL_DORKS, build_email_dorks
 from rangus.utils.email_extract import belongs_to_domain, extract_emails
-from rangus.utils.http import HTTPError, fetch, fetch_text
+from rangus.utils.http import HTTPError, fetch, fetch_json, fetch_text
 from rangus.utils.rate_limit import polite_delay
 from rangus.utils.saved_pages import find_pages, google_query, read_page
 
 # Progress goes to stderr so results on stdout can be piped cleanly.
 console = Console(stderr=True)
 
-SOURCES = ("certs", "wayback", "duckduckgo")
+SOURCES = ("certs", "wayback", "hunter", "duckduckgo")
 
 
 class SearchBlockedError(RuntimeError):
@@ -272,13 +275,60 @@ def _run_duckduckgo(
             )
 
 
+# --- Source: Hunter.io (API key) -------------------------------------------------------
+
+
+def _hunter_url(domain: str, limit: int) -> str:
+    return "https://api.hunter.io/v2/domain-search?" + urllib.parse.urlencode(
+        {"domain": domain, "limit": limit}
+    )
+
+
+def _from_hunter(domain: str) -> _Pages:
+    """Hunter.io Domain Search. One search per run (free plans get ~25-50 a month)."""
+    key = keys.get_key("hunter")
+    if not key:
+        raise RuntimeError("no API key (rangus keys set hunter)")
+    headers = {"X-API-KEY": key}  # header, so the key never appears in a URL
+    try:
+        data = fetch_json(_hunter_url(domain, 100), retries=1, headers=headers)
+    except HTTPError as exc:
+        if exc.status != 400:
+            raise
+        # Free plans may fetch at most 10 results per search ("pagination_error").
+        data = fetch_json(_hunter_url(domain, 10), retries=1, headers=headers)
+
+    found = data.get("data", {}).get("emails") if isinstance(data, dict) else None
+    if not isinstance(found, list):
+        raise RuntimeError("Hunter.io returned no usable data")
+    pages: _Pages = []
+    for item in found:
+        if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+            continue
+        sources = item.get("sources") or []
+        uri = next(
+            (s["uri"] for s in sources if isinstance(s, dict) and isinstance(s.get("uri"), str)),
+            f"https://hunter.io/search/{domain}",
+        )
+        pages.append((item["value"], uri))
+    return pages
+
+
 # --- Running ---------------------------------------------------------------------------
 
 _PageSource = Callable[[str], _Pages]
 _PAGE_SOURCES: dict[str, tuple[str, _PageSource]] = {
     "certs": ("Certificate Transparency (crt.sh)", _from_certs),
     "wayback": ("Wayback Machine archived pages", _from_wayback),
+    "hunter": ("Hunter.io", _from_hunter),
 }
+# Sources that only run when an API key is configured (keys.SERVICES name).
+KEYED_SOURCES = {"hunter": "hunter"}
+
+
+def missing_keys(sources: Iterable[str]) -> list[str]:
+    """Keyed sources among `sources` that have no API key configured."""
+    return [s for s in sources if s in KEYED_SOURCES and not keys.get_key(KEYED_SOURCES[s])]
 
 
 def _fetch_pages(name: str, domain: str, verbose: bool) -> _Pages | Exception:
@@ -310,14 +360,23 @@ def run(
     source failed. `debug_dir` saves each raw DuckDuckGo page.
     """
     domain = normalize_domain(domain)
-    wanted = [s for s in SOURCES if s in set(sources)]
-    if not wanted:
+    requested = [s for s in SOURCES if s in set(sources)]
+    if not requested:
         raise ValueError(f"no email sources selected (choose from {', '.join(SOURCES)})")
+    no_key = missing_keys(requested)
+    wanted = [s for s in requested if s not in no_key]
+    if not wanted:
+        raise ValueError(f"{', '.join(no_key)} needs an API key (see: rangus keys list)")
     collector = _Collector(domain, limit)
     failures: dict[str, Exception] = {}
 
     if verbose:
         console.print(f"[bold]Email sources for {domain}[/bold]")
+        if no_key:
+            console.print(
+                f"  [dim]• No API key for: {', '.join(no_key)} "
+                "(optional – see: rangus keys list)[/dim]"
+            )
 
     # certs and wayback hit different hosts and are mostly waiting, so fetch them
     # together; results are then added in the fixed SOURCES order.

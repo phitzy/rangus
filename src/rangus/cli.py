@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,9 +12,11 @@ from typing import Any
 import typer
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
 
 from rangus import __version__
 from rangus import monitor as monitor_mod
+from rangus.core import keys
 from rangus.core.models import ReconReport
 from rangus.modules import emails as emails_mod
 from rangus.modules import recon as recon_mod
@@ -255,10 +259,17 @@ def emails(
                 "Bad --sources",
                 f"{', '.join(unknown) or 'none given'} (choose from {', '.join(emails_mod.SOURCES)})",
             )
+        explicit = sources != ",".join(emails_mod.SOURCES)
+        if explicit and (no_key := emails_mod.missing_keys(chosen)):
+            raise _fail(
+                "Missing API key",
+                f"{', '.join(no_key)} – add one with: rangus keys set {no_key[0]}",
+            )
 
         err.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
         if not quiet:
-            err.print(f"[dim]Sources: {', '.join(chosen)}[/dim]\n")
+            active = [s for s in chosen if s not in emails_mod.missing_keys(chosen)]
+            err.print(f"[dim]Sources: {', '.join(active)}[/dim]\n")
 
         try:
             results = emails_mod.run(
@@ -304,7 +315,7 @@ def subdomains(
 
     err.print(f"[bold cyan]→[/bold cyan] Passive subdomain discovery for [bold]{domain}[/bold]")
     if not quiet:
-        err.print(f"[dim]Sources: {' + '.join(subdomains_mod.SOURCE_LABELS)}[/dim]\n")
+        err.print(f"[dim]Sources: {' + '.join(subdomains_mod.source_labels())}[/dim]\n")
 
     try:
         results = subdomains_mod.run(domain, verbose=not quiet)
@@ -443,6 +454,105 @@ def monitor(
             cfg = monitor_mod.load_config(config)
         except monitor_mod.ConfigError as exc:
             err.print(f"[yellow]Config not reloaded: {escape(str(exc))}[/yellow]")
+
+
+# --- API keys --------------------------------------------------------------------------
+
+keys_app = typer.Typer(
+    help=(
+        "Manage optional API keys for extra sources. Keys are stored in your OS credential "
+        "store (Windows Credential Manager / macOS Keychain / Secret Service), never in plain "
+        "files. Environment variables RANGUS_<SERVICE>_KEY also work and take precedence."
+    ),
+    no_args_is_help=True,
+)
+app.add_typer(keys_app, name="keys")
+
+_KEY_SOURCE_LABELS = {
+    "env": "environment variable",
+    "config": "monitor config",
+    "keyring": "OS credential store",
+}
+
+
+def _service_or_fail(name: str) -> keys.Service:
+    service = keys.SERVICES.get(name.strip().lower())
+    if service is None:
+        raise _fail("Unknown service", f"{name} (choose from {', '.join(keys.SERVICES)})")
+    return service
+
+
+@keys_app.command("list")
+def keys_list(
+    config: Path | None = typer.Option(
+        None, "--config", "-c", help="Also include keys from this monitor config's [keys] table"
+    ),
+) -> None:
+    """Show which services have a key and where it comes from (keys are masked)."""
+    config_keys = _load_monitor_config(config).keys if config else {}
+    table = Table(title="API keys", header_style="bold")
+    for column in ("Service", "Adds", "Key", "From", "Get a key"):
+        table.add_column(column, overflow="fold")
+    with keys.config_keys(config_keys):
+        for s in keys.SERVICES.values():
+            value, where = keys.lookup(s.name)
+            table.add_row(
+                s.name,
+                s.used_for,
+                f"[green]{keys.mask(value)}[/green]" if value else "[dim]not set[/dim]",
+                _KEY_SOURCE_LABELS.get(where, ""),
+                s.signup_url,
+            )
+    out.print(table)
+    err.print(
+        "\n[dim]Add a key:[/dim]  rangus keys set <service>    "
+        "[dim](or set RANGUS_<SERVICE>_KEY, e.g. RANGUS_VIRUSTOTAL_KEY)[/dim]"
+    )
+
+
+@keys_app.command("set")
+def keys_set(
+    service: str = typer.Argument(..., help=f"One of: {', '.join(keys.SERVICES)}"),
+    from_stdin: bool = typer.Option(
+        False, "--stdin", help="Read the key from standard input (for scripts) instead of prompting"
+    ),
+) -> None:
+    """Save a key to the OS credential store. You'll be prompted; input is hidden."""
+    s = _service_or_fail(service)
+    if from_stdin:
+        value = sys.stdin.readline().strip()
+    else:
+        err.print(f"Get a {s.label} key at: {s.signup_url}")
+        value = typer.prompt(f"{s.label} API key", hide_input=True, err=True).strip()
+    if not value:
+        raise _fail("Error", "no key given")
+    try:
+        keys.set_key(s.name, value)
+    except keys.KeyStoreError as exc:
+        err.print(f"[bold red]Could not save the key:[/bold red] {escape(str(exc))}")
+        err.print(f"Use an environment variable instead:  {s.env_var}=<key>")
+        raise typer.Exit(code=1) from None
+    err.print(f"[green]Saved {s.label} key {keys.mask(value)} to the OS credential store.[/green]")
+    if os.environ.get(s.env_var):
+        err.print(f"[yellow]Note: {s.env_var} is set and takes precedence over this key.[/yellow]")
+
+
+@keys_app.command("delete")
+def keys_delete(
+    service: str = typer.Argument(..., help=f"One of: {', '.join(keys.SERVICES)}"),
+) -> None:
+    """Remove a key from the OS credential store."""
+    s = _service_or_fail(service)
+    try:
+        removed = keys.delete_key(s.name)
+    except keys.KeyStoreError as exc:
+        raise _fail("Error", exc) from None
+    if removed:
+        err.print(f"[green]Deleted the {s.label} key from the OS credential store.[/green]")
+    else:
+        err.print(f"No {s.label} key was stored in the OS credential store.")
+    if os.environ.get(s.env_var):
+        err.print(f"[yellow]{s.env_var} is still set in your environment.[/yellow]")
 
 
 # --- Short aliases (hidden from --help; listed in each command's help) ----------------

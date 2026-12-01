@@ -60,7 +60,7 @@ def sources(monkeypatch):
         "api.hackertarget.com": "ht",
     }
 
-    def answer(url, retries=None, timeout=None):
+    def answer(url, retries=None, timeout=None, headers=None):
         value = state[hosts[httpx.URL(url).host]]
         if isinstance(value, Exception):
             raise value

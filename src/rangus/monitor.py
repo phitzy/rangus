@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
 
+from rangus.core import keys
 from rangus.core.models import ReconReport
 from rangus.modules import recon
 from rangus.utils.diff import BaselineError, ReportDiff, diff_reports, load_baseline
@@ -44,6 +45,12 @@ max_dorks = 3                  # email dorks per target
 
 [[target]]
 domain = "example.com"
+
+# Optional API keys for extra sources (see: rangus keys list). Prefer
+# `rangus keys set <service>`, which keeps keys out of files; here, use
+# "env:VARIABLE" to read a key from an environment variable.
+# [keys]
+# virustotal = "env:VT_API_KEY"
 
 # [[target]]
 # domain    = "example.org"
@@ -73,6 +80,7 @@ class Target:
 class MonitorConfig:
     state_dir: Path
     targets: tuple[Target, ...]
+    keys: dict[str, str] = field(default_factory=dict)  # from the optional [keys] table
 
 
 @dataclass
@@ -136,7 +144,15 @@ def load_config(path: str | Path) -> MonitorConfig:
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"{p}: {exc}") from None
 
-    _check_keys(data, {"defaults", "target"}, str(p))
+    _check_keys(data, {"defaults", "target", "keys"}, str(p))
+    raw_keys = data.get("keys", {})
+    if not isinstance(raw_keys, dict):
+        raise ConfigError("[keys] must be a table")
+    try:
+        api_keys = keys.resolve_config_keys(raw_keys)
+    except ValueError as exc:
+        raise ConfigError(f"[keys]: {exc}") from None
+
     defaults = data.get("defaults", {})
     if not isinstance(defaults, dict):
         raise ConfigError("[defaults] must be a table")
@@ -158,7 +174,7 @@ def load_config(path: str | Path) -> MonitorConfig:
     state_dir = Path(str(defaults.get("state_dir", DEFAULT_STATE_DIR))).expanduser()
     if not state_dir.is_absolute():
         state_dir = p.parent / state_dir
-    return MonitorConfig(state_dir=state_dir, targets=targets)
+    return MonitorConfig(state_dir=state_dir, targets=targets, keys=api_keys)
 
 
 def write_example_config(path: str | Path) -> None:
@@ -252,22 +268,27 @@ def notify(result: TargetResult) -> None:
 
 def run_once(config: MonitorConfig, verbose: bool = True) -> list[TargetResult]:
     """Run every target once and return their results (in config order)."""
-    results: list[TargetResult] = []
-    for i, target in enumerate(config.targets, 1):
-        if i > 1 and "emails" in target.modules:
-            polite_delay()  # don't hit the search engine back to back across targets
-        console.print(
-            f"\n[bold cyan]→[/bold cyan] [{i}/{len(config.targets)}] [bold]{target.domain}[/bold]"
-            f" [dim]({', '.join(target.modules)})[/dim]"
-        )
-        result = run_target(config, target, verbose=verbose)
-        if result.error:
-            console.print(f"  [red]{escape(result.error)}[/red]")
-        if result.diff:
-            console.print(f"  [bold]Diff:[/bold] {escape(result.diff.summary())}")
-            notify(result)
-        results.append(result)
-    return results
+    with keys.config_keys(config.keys):
+        return [
+            _run_one(config, target, i, verbose) for i, target in enumerate(config.targets, 1)
+        ]
+
+
+def _run_one(config: MonitorConfig, target: Target, i: int, verbose: bool) -> TargetResult:
+    """Run target number `i`, print its summary and send its webhook."""
+    if i > 1 and "emails" in target.modules:
+        polite_delay()  # don't hit the search engine back to back across targets
+    console.print(
+        f"\n[bold cyan]→[/bold cyan] [{i}/{len(config.targets)}] [bold]{target.domain}[/bold]"
+        f" [dim]({', '.join(target.modules)})[/dim]"
+    )
+    result = run_target(config, target, verbose=verbose)
+    if result.error:
+        console.print(f"  [red]{escape(result.error)}[/red]")
+    if result.diff:
+        console.print(f"  [bold]Diff:[/bold] {escape(result.diff.summary())}")
+        notify(result)
+    return result
 
 
 def new_only(results: list[TargetResult]) -> list[ReconReport]:
