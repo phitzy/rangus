@@ -25,6 +25,7 @@ def emails(
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON to file"),
     show_dorks: bool = typer.Option(False, "--show-dorks", help="Only print the dorks (no searching)"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Less progress output"),
 ) -> None:
     """Discover emails associated with a domain using passive search dorks."""
     if show_dorks:
@@ -36,11 +37,16 @@ def emails(
         return
 
     console.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
-    console.print("[dim]Source: DuckDuckGo HTML + curated dorks (polite delays enabled)[/dim]")
-    console.print("[dim]Note: Results depend on what is publicly indexed. Heavy rate limits possible.[/dim]\n")
+    if not quiet:
+        console.print("[dim]Source: DuckDuckGo HTML + curated dorks[/dim]\n")
 
     try:
-        results = emails_mod.run(domain, limit=limit, max_dorks=max_dorks)
+        results = emails_mod.run(
+            domain,
+            limit=limit,
+            max_dorks=max_dorks,
+            verbose=not quiet,
+        )
     except Exception as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
@@ -67,13 +73,15 @@ def subdomains(
     domain: str = typer.Argument(..., help="Target domain"),
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON results to file"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Less progress output"),
 ) -> None:
     """Passive subdomain discovery (crt.sh + HackerTarget)."""
     console.print(f"[bold cyan]→[/bold cyan] Passive subdomain discovery for [bold]{domain}[/bold]")
-    console.print("[dim]Sources: crt.sh + HackerTarget (free, no API key)[/dim]")
+    if not quiet:
+        console.print("[dim]Sources: crt.sh + HackerTarget[/dim]\n")
 
     try:
-        results = subdomains_mod.run(domain)
+        results = subdomains_mod.run(domain, verbose=not quiet)
     except Exception as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=1)
@@ -99,28 +107,24 @@ def recon(
     domain: str = typer.Argument(..., help="Target domain"),
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write results to file"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Less progress output"),
 ) -> None:
     """Run full passive recon (emails + subdomains)."""
     console.print(f"[bold]Full passive recon for[/bold] {domain}\n")
 
-    # Subdomains first (usually faster / more reliable)
     console.print("[bold]1/2 Subdomains[/bold]")
     try:
-        subs = subdomains_mod.run(domain)
+        subs = subdomains_mod.run(domain, verbose=not quiet)
     except Exception as exc:
         console.print(f"[red]Subdomains failed: {exc}[/red]")
         subs = []
 
-    console.print(f"[dim]→ {len(subs)} subdomains[/dim]\n")
-
     console.print("[bold]2/2 Emails[/bold]")
     try:
-        emails = emails_mod.run(domain, limit=40, max_dorks=4)
+        emails = emails_mod.run(domain, limit=40, max_dorks=4, verbose=not quiet)
     except Exception as exc:
         console.print(f"[red]Emails failed: {exc}[/red]")
         emails = []
-
-    console.print(f"[dim]→ {len(emails)} emails[/dim]\n")
 
     report = ReconReport(target=domain, emails=emails, subdomains=subs)
 
@@ -138,6 +142,8 @@ def recon(
             print_emails(emails)
         if not subs and not emails:
             console.print("[yellow]No results from either module.[/yellow]")
+        else:
+            console.print(f"\n[dim]Total: {len(subs)} subdomains, {len(emails)} emails[/dim]")
 
 
 if __name__ == "__main__":
