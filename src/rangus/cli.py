@@ -5,7 +5,8 @@ import typer
 from rich.console import Console
 
 from rangus.modules import subdomains as subdomains_mod
-from rangus.utils.output import print_subdomains, to_json
+from rangus.modules import emails as emails_mod
+from rangus.utils.output import print_subdomains, print_emails, to_json
 from rangus.core.models import ReconReport
 
 app = typer.Typer(
@@ -19,12 +20,46 @@ console = Console()
 @app.command()
 def emails(
     domain: str = typer.Argument(..., help="Target domain (e.g. example.com)"),
-    limit: int = typer.Option(50, "--limit", "-l", help="Max results to return"),
+    limit: int = typer.Option(40, "--limit", "-l", help="Max emails to return"),
+    max_dorks: int = typer.Option(5, "--max-dorks", help="How many dorks to run"),
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON to file"),
+    show_dorks: bool = typer.Option(False, "--show-dorks", help="Only print the dorks (no searching)"),
 ) -> None:
-    """Discover emails associated with a domain using passive Google dorking."""
-    console.print(f"[bold]Email recon for[/bold] {domain} (not yet implemented)")
-    # Next module we will build
+    """Discover emails associated with a domain using passive search dorks."""
+    if show_dorks:
+        dorks = emails_mod.list_dorks(domain)
+        console.print(f"[bold]Dorks for {domain}:[/bold]\n")
+        for i, d in enumerate(dorks, 1):
+            console.print(f"  {i}. {d}")
+        console.print("\n[dim]Copy any of these into a browser search if automated fetching is blocked.[/dim]")
+        return
+
+    console.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
+    console.print("[dim]Source: DuckDuckGo HTML + curated dorks (polite delays enabled)[/dim]")
+    console.print("[dim]Note: Results depend on what is publicly indexed. Heavy rate limits possible.[/dim]\n")
+
+    try:
+        results = emails_mod.run(domain, limit=limit, max_dorks=max_dorks)
+    except Exception as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+
+    if not results:
+        console.print("[yellow]No emails found for this domain with the current dorks.[/yellow]")
+        console.print("Try:  rangus emails <domain> --show-dorks")
+        return
+
+    if json_out or output:
+        report = ReconReport(target=domain, emails=results)
+        text = to_json(report, path=output)
+        if json_out and not output:
+            console.print(text)
+        elif output:
+            console.print(f"[green]Wrote {len(results)} emails to {output}[/green]")
+    else:
+        print_emails(results)
+        console.print(f"\n[dim]Found {len(results)} unique emails[/dim]")
 
 
 @app.command()
@@ -33,7 +68,7 @@ def subdomains(
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write JSON results to file"),
 ) -> None:
-    """Passive subdomain discovery (Certificate Transparency via crt.sh)."""
+    """Passive subdomain discovery (crt.sh + HackerTarget)."""
     console.print(f"[bold cyan]→[/bold cyan] Passive subdomain discovery for [bold]{domain}[/bold]")
     console.print("[dim]Sources: crt.sh + HackerTarget (free, no API key)[/dim]")
 
@@ -56,7 +91,7 @@ def subdomains(
             console.print(f"[green]Wrote {len(results)} subdomains to {output}[/green]")
     else:
         print_subdomains(results)
-        console.print(f"\n[dim]Found {len(results)} unique subdomains (source: crt.sh)[/dim]")
+        console.print(f"\n[dim]Found {len(results)} unique subdomains[/dim]")
 
 
 @app.command()
@@ -65,10 +100,44 @@ def recon(
     json_out: bool = typer.Option(False, "--json", help="Output as JSON"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write results to file"),
 ) -> None:
-    """Run full passive recon (emails + subdomains + enrichment)."""
-    console.print(f"[bold]Full passive recon for[/bold] {domain} (emails module still pending)")
-    # For now just call subdomains as a preview
-    subdomains(domain=domain, json_out=json_out, output=output)
+    """Run full passive recon (emails + subdomains)."""
+    console.print(f"[bold]Full passive recon for[/bold] {domain}\n")
+
+    # Subdomains first (usually faster / more reliable)
+    console.print("[bold]1/2 Subdomains[/bold]")
+    try:
+        subs = subdomains_mod.run(domain)
+    except Exception as exc:
+        console.print(f"[red]Subdomains failed: {exc}[/red]")
+        subs = []
+
+    console.print(f"[dim]→ {len(subs)} subdomains[/dim]\n")
+
+    console.print("[bold]2/2 Emails[/bold]")
+    try:
+        emails = emails_mod.run(domain, limit=40, max_dorks=4)
+    except Exception as exc:
+        console.print(f"[red]Emails failed: {exc}[/red]")
+        emails = []
+
+    console.print(f"[dim]→ {len(emails)} emails[/dim]\n")
+
+    report = ReconReport(target=domain, emails=emails, subdomains=subs)
+
+    if json_out or output:
+        text = to_json(report, path=output)
+        if json_out and not output:
+            console.print(text)
+        elif output:
+            console.print(f"[green]Full report written to {output}[/green]")
+    else:
+        if subs:
+            print_subdomains(subs)
+            console.print()
+        if emails:
+            print_emails(emails)
+        if not subs and not emails:
+            console.print("[yellow]No results from either module.[/yellow]")
 
 
 if __name__ == "__main__":
