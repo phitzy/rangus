@@ -10,7 +10,7 @@ class Settings:
     user_agent: str = (
         "Mozilla/5.0 (compatible; rangus/0.1; +https://github.com/yourname/rangus)"
     )
-    timeout: float = 15.0
+    timeout: float = 30.0
     max_retries: int = 3
 
     # Rate limiting (be polite)

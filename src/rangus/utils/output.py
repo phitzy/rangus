@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Sequence
 
 from rich.console import Console
 from rich.table import Table
@@ -14,8 +14,8 @@ from rangus.core.models import ReconReport, EmailResult, SubdomainResult
 console = Console()
 
 
-def print_emails(emails: list[EmailResult]) -> None:
-    table = Table(title="Discovered Emails")
+def print_emails(emails: Sequence[EmailResult]) -> None:
+    table = Table(title="Discovered Emails", show_lines=False)
     table.add_column("Email", style="cyan")
     table.add_column("Source")
     table.add_column("URL", overflow="fold")
@@ -24,12 +24,13 @@ def print_emails(emails: list[EmailResult]) -> None:
     console.print(table)
 
 
-def print_subdomains(subs: list[SubdomainResult]) -> None:
-    table = Table(title="Discovered Subdomains")
+def print_subdomains(subs: Sequence[SubdomainResult]) -> None:
+    table = Table(title="Discovered Subdomains", show_header=True, header_style="bold")
+    table.add_column("#", style="dim", width=4)
     table.add_column("Subdomain", style="green")
-    table.add_column("Source")
-    for s in subs:
-        table.add_row(s.subdomain, s.source)
+    table.add_column("Source", style="dim")
+    for i, s in enumerate(subs, 1):
+        table.add_row(str(i), s.subdomain, s.source)
     console.print(table)
 
 
