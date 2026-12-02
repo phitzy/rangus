@@ -218,18 +218,6 @@ rangus keys delete virustotal
 
 ---
 
-## How it works
-
-**Emails.** Three automatic sources, all passive and keyless. When two sources find the same address, it's credited to the first one in this order:
-
-| Source       | What it reads | Notes |
-|--------------|---------------|-------|
-| `certs`      | Email identities on Certificate Transparency certificates (crt.sh) | Shares the crt.sh download with the subdomain module, so `recon` fetches it once |
-| `wayback`    | The newest archived copy of ~20 contact-type pages (`/contact`, `/about`, `/team`, `/people`, `/privacy`, `security.txt`, ...) | Read from the Wayback Machine, never from the target. Each result's `url` is the snapshot |
-| `duckduckgo` | The dorks below, against DuckDuckGo's HTML endpoint | Runs last and only until `--limit` is reached. DuckDuckGo often answers with a CAPTCHA; that's detected and reported, never treated as "no results" |
-
-Pick sources with `--sources certs,wayback` (default: all three). If everything comes back empty *and* DuckDuckGo was blocked, the command exits with code 2 rather than claiming there are no emails.
-
 **Google dorking.** Automated Google searching isn't viable: plain HTTP requests get a block page, automated queries break Google's terms, and the official Custom Search JSON API is closed to new customers and shuts down on 1 January 2027. So rangus does the parts a browser can't:
 
 1. `rangus emails example.com --show-dorks` prints each dork with a ready-to-click Google link, including Google-only dorks (`intext:`, `intitle:`, `OR` groups, GitHub / Pastebin).
@@ -241,72 +229,6 @@ Every source uses the same extractor. It rejoins addresses split by search-term 
 **Subdomains.** Five keyless sources are queried at the same time: crt.sh and CertSpotter (two independent views of the Certificate Transparency logs), HackerTarget's hostsearch (DNS data), subdomain.center (an aggregated dataset) and urlscan.io (hosts seen in public website scans). Wildcard entries are normalized, anything that isn't a hostname under the target is dropped, and the results are merged. Each subdomain is credited to the first source in that order that found it. Sources with an API key configured (VirusTotal, SecurityTrails, Chaos, AlienVault OTX; see *Optional API keys*) run alongside them and are credited after the keyless ones. A source that is down or rate-limited is skipped, and the run only fails if every source fails.
 
 Custom dork templates can be set in `rangus.core.config.Settings.dork_templates`.
-
----
-
-## Design principles
-
-1. **Passive only.** Never send traffic that could be considered active reconnaissance against the target. All requests go to third-party sources (search engines, CT logs), never to the target itself.
-2. **Usable daily.** Clean CLI, sensible defaults, machine-readable output, pipe-friendly stdout.
-3. **Transparent.** Every dork and data source is documented and configurable.
-4. **Ethical by default.** Clear warnings, rate limiting, and documentation of legal considerations.
-5. **Well engineered.** Modular architecture, type hints, tests that never touch the network.
-
----
-
-## Project structure
-
-```
-rangus/
-├── src/rangus/
-│   ├── __init__.py
-│   ├── __main__.py          # python -m rangus
-│   ├── cli.py               # Typer CLI: emails / subdomains / recon / monitor
-│   ├── monitor.py           # TOML config, per-target baselines, webhook
-│   ├── core/
-│   │   ├── models.py        # Pydantic models: EmailResult, SubdomainResult, ReconReport
-│   │   ├── config.py        # Settings & defaults (delays, proxy, dork templates)
-│   │   └── keys.py          # Optional API keys: OS credential store, env vars, config
-│   ├── modules/
-│   │   ├── emails.py        # Email discovery: CT logs, Wayback, DuckDuckGo, saved Google pages
-│   │   ├── recon.py         # Runs several modules into one report (recon + monitor)
-│   │   └── subdomains.py    # Subdomain discovery: 5 keyless + 4 optional keyed sources
-│   └── utils/
-│       ├── domain.py        # Domain normalization & host matching
-│       ├── dorks.py         # Dork templates & query builder
-│       ├── email_extract.py # Email extraction from search-result HTML
-│       ├── saved_pages.py   # Reading browser-saved pages (.html / .mhtml) for --import
-│       ├── http.py          # Shared HTTP client (retries, headers, proxy)
-│       ├── rate_limit.py    # Polite pacing
-│       ├── output.py        # Table / JSON / CSV / plain formatters
-│       └── diff.py          # --diff baseline loading and comparison
-├── tests/                   # pytest; all network calls are stubbed
-├── pyproject.toml
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Development
-
-```bash
-pip install -e ".[dev]"
-pytest          # unit + CLI tests, no network needed
-ruff check src tests
-mypy src
-```
-
----
-
-## Ethical & legal notes
-
-- This tool uses only publicly available information and search-engine results.
-- Automated searching can still trigger rate limits or CAPTCHAs. The tool is designed to be polite and to stop when it is blocked.
-- Always make sure you have authorization (or are operating within legal OSINT boundaries) before using results against any organization.
-- Do not use this tool to harass, spam, or violate terms of service.
-
-The author is not responsible for misuse.
 
 ---
 
