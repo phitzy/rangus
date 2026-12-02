@@ -6,17 +6,6 @@ Inspired by tools like DNSDumpster, `rangus` focuses on *passive-only* technique
 
 Built to be practical while clearly demonstrating OSINT methodology, ethical constraints, and solid software engineering practices.
 
----
-
-## Why this exists
-
-Most recon tools either:
-- Do too much (and cross ethical/legal lines), or
-- Are web-only and hard to integrate into workflows.
-
-`rangus` aims for the sweet spot: a focused, scriptable CLI that security practitioners can actually run regularly, and that plays well with other tools through pipes and files.
-
----
 
 ## Features
 
@@ -32,8 +21,6 @@ Most recon tools either:
 | API keys        | Optional extra sources (VirusTotal, SecurityTrails, Chaos, OTX, Hunter.io, urlscan.io); keys kept in the OS credential store | Working  |
 | Proxy support   | Optional HTTP proxy via `Settings.proxy`                             | Config only (no CLI flag yet) |
 
-**Planned:** a `dns` module (live/stale hosts, mail security records), Wayback Machine URLs, first/last-seen dates for subdomains, and CLI flags for proxy and delay settings.
-
 ---
 
 ## Install
@@ -42,6 +29,12 @@ Most recon tools either:
 git clone https://github.com/phitzy/rangus rangus
 cd rangus
 pip install -e .            # or: pip install -e ".[dev]" for tests and linters
+```
+
+or
+
+```bash
+pip install rangus
 ```
 
 Requires Python 3.12+.
