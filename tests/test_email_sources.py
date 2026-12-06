@@ -20,9 +20,14 @@ def world(monkeypatch):
     Stub every email source:
       state["certs"]   – crt.sh identities (list) or an exception
       state["wayback"] – {path: html | exception}; missing paths are "never archived"
+      state["cdx"]     – None: the CDX index lists exactly the paths in state["wayback"];
+                         an exception: the index lookup fails with it
       state["ddg"]     – list of DuckDuckGo pages, consumed in order
     """
-    state = {"certs": [], "wayback": {}, "ddg": [], "ddg_calls": [], "wayback_calls": []}
+    state = {
+        "certs": [], "wayback": {}, "cdx": None, "ddg": [], "ddg_calls": [], "wayback_calls": [],
+        "cdx_calls": [],
+    }
 
     def certs(domain):
         if isinstance(state["certs"], Exception):
@@ -30,6 +35,12 @@ def world(monkeypatch):
         return state["certs"]
 
     def fetch(url, retries=None, timeout=None):
+        if "/cdx/search/" in url:
+            state["cdx_calls"].append(url)
+            if isinstance(state["cdx"], Exception):
+                raise state["cdx"]
+            keys = "".join(f"com,example)/{p}\n" for p in state["wayback"])
+            return httpx.Response(200, text=keys, request=httpx.Request("GET", url))
         state["wayback_calls"].append(url)
         path = url.split("/", 8)[-1]  # .../web/3id_/https://example.com/<path>
         value = state["wayback"].get(path)
@@ -110,18 +121,78 @@ def test_wayback_extracts_from_archived_pages_with_snapshot_url(world):
     assert [r.email for r in results] == ["info@example.com", "security@example.com"]
     assert results[0].source == "wayback"
     assert results[0].url.endswith("id_/https://example.com/contact")
-    assert len(world["wayback_calls"]) == len(emails.WAYBACK_PATHS)
+    # One index query, then only the two archived pages.
+    assert len(world["cdx_calls"]) == 1
+    assert len(world["wayback_calls"]) == 2
     assert all("/web/3id_/https://example.com/" in u for u in world["wayback_calls"])
 
 
 def test_wayback_never_archived_is_empty_not_failure(world):
     assert emails.run("example.com", sources=["wayback"], verbose=False) == []
+    assert world["wayback_calls"] == []  # the index said nothing was archived
+
+
+def test_wayback_index_query_matches_only_the_listed_paths(world):
+    import re
+    import urllib.parse
+
+    emails._archived_paths("www.example.com")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(world["cdx_calls"][0]).query)
+    assert query["url"] == ["www.example.com/"] and query["matchType"] == ["prefix"]
+    pattern = next(f for f in query["filter"] if f.startswith("urlkey:"))[len("urlkey:"):]
+    for key in ("com,example)/", "com,example)/contact", "com,example)/contact/",
+                "com,example)/.well-known/security.txt"):
+        assert re.fullmatch(pattern, key), key
+    for key in ("com,example)/blog", "com,example)/contact?x=1", "com,example,sub)/contact",
+                "com,example)/securityxtxt"):
+        assert not re.fullmatch(pattern, key), key
+
+
+def test_wayback_index_lists_paths_with_trailing_slash(world, monkeypatch):
+    listing = "com,example)/\ncom,example)/team/\ncom,example)/blog\n"
+    monkeypatch.setattr(
+        emails, "fetch", lambda url, retries=None, timeout=None: httpx.Response(200, text=listing)
+    )
+    assert emails._archived_paths("example.com") == ["", "team"]
 
 
 def test_wayback_down_is_a_failure(world):
     world["wayback"] = {p: HTTPError("503", 503) for p in emails.WAYBACK_PATHS}
     with pytest.raises(RuntimeError, match="all email sources failed"):
         emails.run("example.com", sources=["wayback"], verbose=False)
+
+
+def test_wayback_stops_after_consecutive_failures(world, monkeypatch):
+    monkeypatch.setattr(emails, "_WAYBACK_WORKERS", 1)  # deterministic order
+    world["cdx"] = HTTPError("Failed after 2 attempts: timed out")
+    world["wayback"] = {p: HTTPError("timed out") for p in emails.WAYBACK_PATHS}
+    with pytest.raises(RuntimeError, match="Wayback Machine unavailable"):
+        emails._from_wayback("example.com")
+    assert len(world["wayback_calls"]) == emails._WAYBACK_MAX_CONSECUTIVE_FAILURES
+
+
+def test_wayback_index_down_falls_back_to_single_attempts(world, monkeypatch):
+    seen = []
+    real = emails._wayback_snapshot
+    monkeypatch.setattr(
+        emails, "_wayback_snapshot", lambda d, p, retries=3: (seen.append(retries), real(d, p, retries))[1]
+    )
+    world["cdx"] = HTTPError("503", 503)
+    world["wayback"] = {"contact": "info@example.com"}
+    results = emails.run("example.com", sources=["wayback"], verbose=False)
+    assert [r.email for r in results] == ["info@example.com"]
+    assert len(world["wayback_calls"]) == len(emails.WAYBACK_PATHS)  # 404s don't count as failures
+    assert set(seen) == {1}
+
+
+def test_wayback_isolated_failures_keep_going(world, monkeypatch):
+    monkeypatch.setattr(emails, "_WAYBACK_WORKERS", 1)
+    paths = emails.WAYBACK_PATHS
+    world["wayback"] = {p: (HTTPError("503", 503) if i % 2 else f"x{i}@example.com")
+                        for i, p in enumerate(paths)}
+    pages = emails._from_wayback("example.com")
+    assert len(pages) == (len(paths) + 1) // 2
+    assert len(world["wayback_calls"]) == len(paths)
 
 
 def test_wayback_skips_non_text_snapshots(world):
