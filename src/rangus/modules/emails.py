@@ -17,6 +17,8 @@ save the result pages in your browser and extract them with `--import`
 
 from __future__ import annotations
 
+import re
+import threading
 import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -127,14 +129,53 @@ WAYBACK_PATHS = (
     "security.txt",
 )
 _WAYBACK_WORKERS = 3  # archive.org rate-limits (429) bursts of parallel requests
+# Give up on the remaining pages after this many failures in a row: the archive
+# is most likely down, and every further request would wait out its own retries.
+_WAYBACK_MAX_CONSECUTIVE_FAILURES = 3
+_CDX_TIMEOUT = 20.0  # the index lookup is one small query; don't wait the full default
 
 
-def _wayback_snapshot(domain: str, path: str) -> tuple[str, str] | None:
+def _surt_host(domain: str) -> str:
+    """The host part of a CDX urlkey: "www.Example.com" -> "com,example"."""
+    labels = domain.lower().split(".")
+    if labels[0] == "www":
+        labels = labels[1:]
+    return ",".join(reversed(labels))
+
+
+def _archived_paths(domain: str) -> list[str]:
+    """
+    The WAYBACK_PATHS that have at least one capture, from a single CDX index
+    query, in WAYBACK_PATHS order. Raises HTTPError if the index can't be reached.
+    """
+    host = _surt_host(domain)
+    by_key = {f"{host})/{p}".lower().rstrip("/"): p for p in WAYBACK_PATHS}
+    # The regex matches the whole urlkey (anchored, so it works whether the
+    # server uses find or matches), optionally with a trailing slash.
+    alternatives = "|".join(re.escape(p.lower()) for p in WAYBACK_PATHS)
+    params = urllib.parse.urlencode(
+        [
+            ("url", f"{domain}/"),
+            ("matchType", "prefix"),
+            ("fl", "urlkey"),
+            ("collapse", "urlkey"),
+            ("filter", f"urlkey:^{re.escape(host)}\\)/({alternatives})/?$"),
+            ("filter", "!statuscode:[45].."),  # only ever captured as an error page
+        ]
+    )
+    text = fetch(
+        f"https://web.archive.org/cdx/search/cdx?{params}", retries=2, timeout=_CDX_TIMEOUT
+    ).text
+    found = {by_key.get(line.strip().rstrip("/")) for line in text.splitlines()}
+    return [p for p in WAYBACK_PATHS if p in found]
+
+
+def _wayback_snapshot(domain: str, path: str, retries: int = 3) -> tuple[str, str] | None:
     """(page text, snapshot URL) of the newest capture, or None if never archived."""
     # "3" as the timestamp means "closest to the far future", i.e. the newest
     # capture; "id_" returns the original page without the Wayback toolbar.
     try:
-        resp = fetch(f"https://web.archive.org/web/3id_/https://{domain}/{path}", retries=3)
+        resp = fetch(f"https://web.archive.org/web/3id_/https://{domain}/{path}", retries=retries)
     except HTTPError as exc:
         if exc.status in (403, 404):  # never archived / excluded from the archive
             return None
@@ -145,27 +186,73 @@ def _wayback_snapshot(domain: str, path: str) -> tuple[str, str] | None:
     return resp.text, str(resp.url)
 
 
+class _Skipped(Exception):
+    """A Wayback page not fetched because the archive looked down."""
+
+
 def _from_wayback(domain: str) -> _Pages:
-    """Archived contact-type pages, newest capture of each. Raises if the archive is down."""
+    """
+    Archived contact-type pages, newest capture of each. Raises if the archive is down.
+
+    One CDX index query first finds which paths were ever archived, so only those
+    are fetched. If the index is unavailable, every path is tried, one attempt
+    each; either way the run stops after a few failures in a row.
+    """
+    try:
+        paths = _archived_paths(domain)
+        retries = 3
+    except HTTPError as exc:
+        console.print(
+            f"  [yellow]• Wayback index lookup failed ({escape(str(exc))}); "
+            "trying each page directly[/yellow]"
+        )
+        paths, retries = list(WAYBACK_PATHS), 1  # the archive is already struggling
+    if not paths:
+        return []
+
+    lock = threading.Lock()
+    streak = 0  # failures in a row, in completion order
+    stop = threading.Event()
+
+    def get(path: str) -> tuple[str, str] | None:
+        nonlocal streak
+        if stop.is_set():
+            raise _Skipped
+        try:
+            snap = _wayback_snapshot(domain, path, retries)
+        except Exception:
+            with lock:
+                streak += 1
+                if streak >= _WAYBACK_MAX_CONSECUTIVE_FAILURES:
+                    stop.set()
+            raise
+        with lock:
+            streak = 0
+        return snap
+
+    pages: _Pages = []
+    errors: list[Exception] = []
+    skipped = 0
     with ThreadPoolExecutor(max_workers=_WAYBACK_WORKERS) as pool:
-        futures = [pool.submit(_wayback_snapshot, domain, p) for p in WAYBACK_PATHS]
-        pages: _Pages = []
-        errors: list[Exception] = []
-        for future in futures:  # in WAYBACK_PATHS order, so results are stable
+        futures = [pool.submit(get, p) for p in paths]
+        for future in futures:  # in path order, so results are stable
             try:
                 snap = future.result()
+            except _Skipped:
+                skipped += 1
+                continue
             except Exception as exc:
                 errors.append(exc)
                 continue
             if snap:
                 pages.append(snap)
 
-    if errors and len(errors) == len(WAYBACK_PATHS):
+    if errors and not pages and (skipped or len(errors) == len(paths)):
         raise RuntimeError(f"Wayback Machine unavailable: {errors[0]}")
     if errors:
         # Partial results are still useful, but say what was missed.
         console.print(
-            f"  [yellow]• Wayback: {len(errors)} of {len(WAYBACK_PATHS)} pages skipped "
+            f"  [yellow]• Wayback: {len(errors) + skipped} of {len(paths)} pages skipped "
             f"({escape(str(errors[0]))})[/yellow]"
         )
     return pages
