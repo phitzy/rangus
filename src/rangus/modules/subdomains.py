@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 from rich.console import Console
@@ -62,20 +62,11 @@ def _collect(raw_names: Iterable[str], domain: str) -> set[str]:
 _CRTSH_TIMEOUT = 90.0
 _CRTSH_TTL = 600.0
 _crtsh_cache: dict[str, tuple[float, list[str]]] = {}
-_crtsh_lock = threading.Lock()
+_crtsh_inflight: dict[str, Future[list[str]]] = {}
+_crtsh_lock = threading.Lock()  # guards _crtsh_cache and _crtsh_inflight
 
 
-def crtsh_identities(domain: str) -> list[str]:
-    """
-    Every identity (DNS name or email address) on crt.sh certificates for
-    `domain` and its subdomains, as raw strings. Cached for a few minutes.
-    Raises on failure (failures are never cached).
-    """
-    with _crtsh_lock:
-        hit = _crtsh_cache.get(domain)
-        if hit and time.monotonic() - hit[0] < _CRTSH_TTL:
-            return hit[1]
-
+def _download_crtsh(domain: str) -> list[str]:
     data = fetch_json(
         f"https://crt.sh/?q=%.{domain}&output=json", retries=3, timeout=_CRTSH_TIMEOUT
     )
@@ -86,10 +77,46 @@ def crtsh_identities(domain: str) -> list[str]:
         raw = entry.get("name_value") if isinstance(entry, dict) else None
         if isinstance(raw, str):
             identities.extend(p for p in _SPLIT_RE.split(raw) if p)
-
-    with _crtsh_lock:
-        _crtsh_cache[domain] = (time.monotonic(), identities)
     return identities
+
+
+def crtsh_identities(domain: str) -> list[str]:
+    """
+    Every identity (DNS name or email address) on crt.sh certificates for
+    `domain` and its subdomains, as raw strings. Cached for a few minutes.
+    Raises on failure (failures are never cached).
+
+    Thread-safe: `recon` runs subdomains and emails at the same time, so a
+    caller that arrives while a download is in flight waits for it and gets
+    the same answer (or the same error) instead of downloading again.
+    """
+    with _crtsh_lock:
+        hit = _crtsh_cache.get(domain)
+        if hit and time.monotonic() - hit[0] < _CRTSH_TTL:
+            return hit[1]
+        pending = _crtsh_inflight.get(domain)
+        if pending is None:
+            pending = _crtsh_inflight[domain] = Future()
+            owner = True
+        else:
+            owner = False
+
+    if not owner:
+        return pending.result()
+
+    try:
+        identities = _download_crtsh(domain)
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    else:
+        pending.set_result(identities)
+        with _crtsh_lock:
+            _crtsh_cache[domain] = (time.monotonic(), identities)
+        return identities
+    finally:
+        with _crtsh_lock:
+            _crtsh_inflight.pop(domain, None)
 
 
 def _from_crtsh(domain: str) -> set[str]:
