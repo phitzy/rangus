@@ -87,7 +87,11 @@ def _get(
     timeout: float | None = None,
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    """GET `url`, retrying network errors and transient statuses with backoff."""
+    """
+    GET `url`, retrying network errors and transient statuses with backoff.
+    A read timeout is not retried: the server got the request and was too slow
+    to answer, so asking again usually just waits out the full timeout again.
+    """
     attempts = settings.max_retries if retries is None else retries
     kwargs: dict[str, Any] = {"timeout": timeout} if timeout else {}
     if headers:
@@ -99,7 +103,9 @@ def _get(
         retry_resp: httpx.Response | None = None  # a retryable response from this attempt
         try:
             resp = _shared_client().get(url, **kwargs)
-        except httpx.TransportError as exc:  # includes timeouts
+        except httpx.ReadTimeout as exc:
+            raise HTTPError(f"Timed out waiting for a response: {exc!r}") from exc
+        except httpx.TransportError as exc:  # connect errors and other timeouts
             last_exc = exc
         else:
             retry_resp = resp

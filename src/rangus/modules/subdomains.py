@@ -59,6 +59,8 @@ def _collect(raw_names: Iterable[str], domain: str) -> set[str]:
 # crt.sh is slow for big domains (20-60 s seen), so it gets a longer timeout.
 # Its answer also holds the email identities the emails module uses, so a
 # successful answer is cached briefly and `recon` only downloads it once.
+# One retry at most (2 attempts) so a struggling crt.sh can't stall a run;
+# a read timeout is never retried (see utils.http._get).
 _CRTSH_TIMEOUT = 90.0
 _CRTSH_TTL = 600.0
 _crtsh_cache: dict[str, tuple[float, list[str]]] = {}
@@ -77,7 +79,7 @@ def crtsh_identities(domain: str) -> list[str]:
             return hit[1]
 
     data = fetch_json(
-        f"https://crt.sh/?q=%.{domain}&output=json", retries=3, timeout=_CRTSH_TIMEOUT
+        f"https://crt.sh/?q=%.{domain}&output=json", retries=2, timeout=_CRTSH_TIMEOUT
     )
     if not isinstance(data, list):
         raise SourceError("returned no usable data")

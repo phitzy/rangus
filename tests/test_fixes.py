@@ -337,3 +337,33 @@ def test_http_error_carries_status(mock_http):
     with pytest.raises(http.HTTPError) as info:
         http.fetch_text("https://x.test/", retries=1)
     assert info.value.status == 404
+
+
+def test_http_read_timeout_is_not_retried(mock_http):
+    calls, responses = mock_http
+    responses += [httpx.ReadTimeout("slow")] * 3
+    with pytest.raises(http.HTTPError, match="Timed out"):
+        http.fetch_json("https://x.test/", retries=3)
+    assert len(calls) == 1
+
+
+def test_http_connect_timeout_is_still_retried(mock_http):
+    calls, responses = mock_http
+    responses += [httpx.ConnectTimeout("no route"), httpx.Response(200, json={"ok": 1})]
+    assert http.fetch_json("https://x.test/", retries=2) == {"ok": 1}
+    assert len(calls) == 2
+
+
+def test_crtsh_allows_at_most_one_retry(monkeypatch):
+    from rangus.modules import subdomains
+
+    seen = {}
+
+    def fake_json(url, retries=None, timeout=None, headers=None):
+        seen["retries"] = retries
+        return []
+
+    monkeypatch.setattr(subdomains, "fetch_json", fake_json)
+    subdomains._crtsh_cache.clear()
+    subdomains.crtsh_identities("retry-cap.test")
+    assert seen["retries"] == 2  # 2 attempts = 1 retry
