@@ -32,6 +32,44 @@ def test_lookup_order_env_then_config_then_keyring(fake_keyring, monkeypatch):
     assert keys.lookup("virustotal") == ("from-keyring", "keyring")  # config scope ended
 
 
+def _count_reads(fake_keyring, monkeypatch):
+    reads = []
+    real = fake_keyring.get_password
+    monkeypatch.setattr(fake_keyring, "get_password", lambda svc, n: reads.append(n) or real(svc, n))
+    return reads
+
+
+def test_keyring_read_once_per_process(fake_keyring, monkeypatch):
+    keys.set_key("virustotal", "vt")
+    reads = _count_reads(fake_keyring, monkeypatch)
+    for _ in range(3):
+        assert keys.get_key("virustotal") == "vt"
+        assert keys.get_key("otx") is None  # misses are cached too
+    subdomains.source_labels()
+    subdomains.active_sources()
+    assert sorted(reads) == ["chaos", "otx", "securitytrails"]  # virustotal cached by set_key
+
+
+def test_set_and_delete_refresh_cached_keys(fake_keyring):
+    assert keys.get_key("hunter") is None
+    keys.set_key("hunter", "first")
+    assert keys.get_key("hunter") == "first"
+    keys.set_key("hunter", "second")
+    assert keys.get_key("hunter") == "second"
+    assert keys.delete_key("hunter") is True
+    assert keys.get_key("hunter") is None
+
+
+def test_cli_emails_checks_missing_keys_once(monkeypatch):
+    calls = []
+    real = emails.missing_keys
+    monkeypatch.setattr(emails, "missing_keys", lambda s: calls.append(1) or real(s))
+    monkeypatch.setattr(emails, "run", lambda *a, **k: [])
+    result = runner.invoke(app, ["emails", "example.com", "--sources", "certs"])
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+
+
 def test_set_delete_and_validation(fake_keyring):
     keys.set_key("hunter", "  abc123  ")
     assert fake_keyring.store[("rangus", "hunter")] == "abc123"
@@ -311,6 +349,25 @@ def test_monitor_config_keys_scope_the_run(tmp_path, monkeypatch):
     monitor_mod.run_once(cfg, verbose=False)
     assert seen == ["chaos-from-env"]
     assert keys.get_key("chaos") is None  # not leaked after the run
+
+
+def test_monitor_every_picks_up_keys_stored_between_runs(fake_keyring, tmp_path, monkeypatch):
+    config = tmp_path / "rangus.toml"
+    config.write_text('[[target]]\ndomain = "example.com"\n', encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(monitor_mod, "run_once", lambda cfg, verbose=True: seen.append(keys.get_key("chaos")) or [])
+    sleeps = []
+
+    def sleep(_):
+        sleeps.append(1)
+        if len(sleeps) > 1:
+            raise KeyboardInterrupt
+        fake_keyring.store[("rangus", "chaos")] = "added-elsewhere"  # e.g. another terminal
+
+    monkeypatch.setattr("rangus.cli.time.sleep", sleep)
+    result = runner.invoke(app, ["monitor", str(config), "--every", "1h", "--quiet"])
+    assert result.exit_code == 0, result.output
+    assert seen == [None, "added-elsewhere"]
 
 
 def test_monitor_config_rejects_bad_keys_table(tmp_path):

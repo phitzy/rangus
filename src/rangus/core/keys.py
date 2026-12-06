@@ -54,6 +54,16 @@ class KeyStoreError(RuntimeError):
 # Keys from a monitor config's [keys] table, active only while it runs.
 _config_keys: dict[str, str] = {}
 
+# Keyring answers (hits and misses) for this process. Each OS credential store
+# read can take tens of milliseconds and a run asks for the same keys several
+# times, so read each service once; set_key/delete_key refresh the entry.
+_keyring_cache: dict[str, str | None] = {}
+
+
+def clear_cache() -> None:
+    """Forget cached keyring answers (e.g. after the store changed outside rangus)."""
+    _keyring_cache.clear()
+
 
 def _service(name: str) -> Service:
     try:
@@ -74,11 +84,14 @@ def _keyring() -> Any:
 
 
 def _from_keyring(name: str) -> str | None:
+    if name in _keyring_cache:
+        return _keyring_cache[name]
     try:
-        value = _keyring().get_password(KEYRING_SERVICE, name)
+        value = _keyring().get_password(KEYRING_SERVICE, name) or None
     except Exception:  # no backend (e.g. headless Linux), locked store, ...
-        return None
-    return value or None
+        value = None
+    _keyring_cache[name] = value
+    return value
 
 
 def lookup(name: str) -> tuple[str | None, str]:
@@ -104,12 +117,14 @@ def set_key(name: str, value: str) -> None:
     value = value.strip()
     if not value:
         raise ValueError("empty key")
+    _keyring_cache.pop(name, None)
     try:
         _keyring().set_password(KEYRING_SERVICE, name, value)
     except KeyStoreError:
         raise
     except Exception as exc:
         raise KeyStoreError(f"could not save to the OS credential store: {exc}") from exc
+    _keyring_cache[name] = value
 
 
 def delete_key(name: str) -> bool:
@@ -117,10 +132,12 @@ def delete_key(name: str) -> bool:
     _service(name)
     if _from_keyring(name) is None:
         return False
+    _keyring_cache.pop(name, None)
     try:
         _keyring().delete_password(KEYRING_SERVICE, name)
     except Exception as exc:
         raise KeyStoreError(f"could not delete from the OS credential store: {exc}") from exc
+    _keyring_cache[name] = None
     return True
 
 
