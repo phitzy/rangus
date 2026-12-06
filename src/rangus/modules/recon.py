@@ -7,11 +7,12 @@ Shared by `rangus recon` and `rangus monitor`.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 from rich.console import Console
 from rich.markup import escape
 
-from rangus.core.models import ReconReport
+from rangus.core.models import EmailResult, ReconReport, SubdomainResult
 from rangus.modules import emails, subdomains
 
 console = Console(stderr=True)
@@ -29,7 +30,8 @@ def run(
     verbose: bool = True,
 ) -> tuple[ReconReport, list[str]]:
     """
-    Run the requested modules (in the fixed MODULES order) against `domain`.
+    Run the requested modules concurrently against `domain`; results and
+    notes are recorded in the fixed MODULES order.
 
     A failing module never stops the others; the failure is recorded in the
     report's notes. Returns (report, sections), where `sections` lists the
@@ -43,15 +45,21 @@ def run(
     report = ReconReport(target=domain)
     sections: list[str] = []
 
-    for step, module in enumerate(wanted, 1):
-        console.print(f"[bold]{step}/{len(wanted)} {module.capitalize()}[/bold]")
+    def run_module(module: str) -> list[SubdomainResult] | list[EmailResult]:
+        if module == "subdomains":
+            return subdomains.run(domain, verbose=verbose)
+        return emails.run(domain, limit=limit, max_dorks=max_dorks, verbose=verbose)
+
+    # The modules query different hosts and spend most of their time waiting,
+    # so run them together. crt.sh, which both use, is still downloaded once
+    # (see subdomains.crtsh_identities). Results are recorded in MODULES order.
+    console.print(f"[bold]Running {', '.join(wanted)}[/bold]")
+    with ThreadPoolExecutor(max_workers=max(1, len(wanted))) as pool:
+        futures = {module: pool.submit(run_module, module) for module in wanted}
+
+    for module in wanted:
         try:
-            if module == "subdomains":
-                report.subdomains = subdomains.run(domain, verbose=verbose)
-            else:
-                report.emails = emails.run(
-                    domain, limit=limit, max_dorks=max_dorks, verbose=verbose
-                )
+            setattr(report, module, futures[module].result())
             sections.append(module)
         except Exception as exc:
             kind = "blocked" if isinstance(exc, emails.SearchBlockedError) else "failed"
