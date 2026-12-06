@@ -41,6 +41,7 @@ def fake_keyring(monkeypatch):
     for service in keys.SERVICES.values():
         monkeypatch.delenv(service.env_var, raising=False)
     keys._config_keys.clear()
+    keys.clear_cache()
     return ring
 
 

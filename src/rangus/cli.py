@@ -260,7 +260,8 @@ def emails(
                 f"{', '.join(unknown) or 'none given'} (choose from {', '.join(emails_mod.SOURCES)})",
             )
         explicit = sources != ",".join(emails_mod.SOURCES)
-        if explicit and (no_key := emails_mod.missing_keys(chosen)):
+        no_key = emails_mod.missing_keys(chosen)
+        if explicit and no_key:
             raise _fail(
                 "Missing API key",
                 f"{', '.join(no_key)} – add one with: rangus keys set {no_key[0]}",
@@ -268,7 +269,7 @@ def emails(
 
         err.print(f"[bold cyan]→[/bold cyan] Passive email discovery for [bold]{domain}[/bold]")
         if not quiet:
-            active = [s for s in chosen if s not in emails_mod.missing_keys(chosen)]
+            active = [s for s in chosen if s not in no_key]
             err.print(f"[dim]Sources: {', '.join(active)}[/dim]\n")
 
         try:
@@ -449,6 +450,8 @@ def monitor(
             time.sleep(interval)
         except KeyboardInterrupt:
             raise typer.Exit() from None
+        # Pick up keys stored meanwhile (e.g. `rangus keys set` in another terminal).
+        keys.clear_cache()
         # Pick up config edits between runs; keep the last good config if broken.
         try:
             cfg = monitor_mod.load_config(config)
