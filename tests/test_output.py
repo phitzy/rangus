@@ -80,7 +80,7 @@ def test_cli_plain_stdout_contains_only_results(stub_sources):
 
 
 def test_cli_json_stdout_is_valid_json(stub_sources):
-    result = runner.invoke(app, ["recon", "example.com", "--format", "json", "-q"])
+    result = runner.invoke(app, ["example.com", "--format", "json", "-q"])
     assert result.exit_code == 0, result.output
     data = json.loads(result.stdout)
     assert len(data["subdomains"]) == 2
@@ -110,7 +110,7 @@ def test_cli_table_with_output_saves_json(stub_sources, tmp_path):
 
 
 def test_cli_table_prints_results(stub_sources):
-    result = runner.invoke(app, ["recon", "example.com", "-q"])
+    result = runner.invoke(app, ["example.com", "-q"])
     assert result.exit_code == 0, result.output
     assert "api.example.com" in result.stdout
     assert "jane@example.com" in result.stdout

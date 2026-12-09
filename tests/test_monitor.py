@@ -246,15 +246,15 @@ def test_email_alias_with_short_show_dorks(alias):
     assert "site:example.com" in result.stdout
 
 
-def test_recon_alias_with_short_flags(world, tmp_path):
+def test_bare_domain_runs_recon_with_short_flags(world, tmp_path):
     world["subs"] = {"example.com": ["a.example.com"]}
     state = tmp_path / "s.json"
-    result = runner.invoke(app, ["r", "example.com", "-q", "-j", "-n", "2", "-d", str(state)])
+    result = runner.invoke(app, ["example.com", "-q", "-j", "-n", "2", "-d", str(state)])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["subdomains"][0]["subdomain"] == "a.example.com"
 
 
-@pytest.mark.parametrize("args", [["-h"], ["recon", "-h"], ["s", "-h"], ["monitor", "-h"]])
+@pytest.mark.parametrize("args", [["-h"], ["example.com", "-h"], ["s", "-h"], ["monitor", "-h"]])
 def test_short_help_flag(args):
     result = runner.invoke(app, args)
     assert result.exit_code == 0
@@ -265,3 +265,23 @@ def test_aliases_are_hidden_from_help():
     result = runner.invoke(app, ["--help"])
     assert "monitor" in result.stdout
     assert "│ sub " not in result.stdout and "| sub " not in result.stdout
+
+
+def test_options_before_domain_run_recon(world, tmp_path):
+    world["subs"] = {"example.com": ["a.example.com"]}
+    result = runner.invoke(app, ["-q", "-j", "example.com", "-d", str(tmp_path / "s.json")])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["subdomains"][0]["subdomain"] == "a.example.com"
+
+
+@pytest.mark.parametrize("name", ["recon", "r"])
+def test_recon_is_no_longer_a_command(name):
+    result = runner.invoke(app, [name, "example.com"])
+    assert result.exit_code == 2
+    assert "No such command" in result.output
+
+
+def test_mistyped_command_still_suggests():
+    result = runner.invoke(app, ["subdomain", "example.com"])
+    assert result.exit_code == 2
+    assert "subdomains" in result.output

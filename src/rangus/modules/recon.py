@@ -1,7 +1,7 @@
 """
 Run several modules against one domain and combine them into one report.
 
-Shared by `rangus recon` and `rangus monitor`.
+Shared by full recon (`rangus example.com`) and `rangus monitor`.
 """
 
 from __future__ import annotations

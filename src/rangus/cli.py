@@ -13,6 +13,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
 from rangus import __version__
 from rangus import monitor as monitor_mod
@@ -32,14 +33,64 @@ from rangus.utils.output import (
 )
 from rangus.utils.output import console as out
 
+_HELP_OPTIONS = ["-h", "--help"]
+_VERSION_OPTIONS = ("-V", "--version")
+
+
+class _DomainGroup(TyperGroup):
+    """
+    `rangus DOMAIN [OPTIONS]` runs the full recon; anything else is a subcommand.
+
+    The first argument counts as a domain when it isn't a command name and
+    either contains a dot (every valid domain does) or is a recon option, as in
+    `rangus -q example.com`. A bare word like `subdomain` still gets the usual
+    "No such command ... Did you mean 'subdomains'?" error.
+    """
+
+    def _is_recon(self, args: list[str]) -> bool:
+        if not args or args[0] in self.commands:
+            return False
+        first = args[0]
+        if first.startswith("-"):
+            return first not in _HELP_OPTIONS and first not in _VERSION_OPTIONS
+        return "." in first
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if self._is_recon(args):
+            # Skip the group's own parsing; invoke() hands every arg to recon.
+            ctx._protected_args, ctx.args = [], []
+            ctx.meta["rangus.recon_args"] = list(args)
+            return []
+        return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: Any) -> Any:
+        recon_args = ctx.meta.pop("rangus.recon_args", None)
+        if recon_args is None:
+            return super().invoke(ctx)
+        cmd = typer.main.get_command(_recon_app)
+        # Recon runs as the top-level command, so its usage reads "rangus [OPTIONS] DOMAIN".
+        with cmd.make_context(ctx.info_name, recon_args) as sub_ctx:
+            return sub_ctx.command.invoke(sub_ctx)
+
+
 app = typer.Typer(
     name="rangus",
-    help="Passive recon tool - email discovery + supporting OSINT (DNSDumpster-adjacent).",
+    cls=_DomainGroup,
+    help=(
+        "Passive recon tool - email discovery + supporting OSINT (DNSDumpster-adjacent).\n\n"
+        "Run [bold]rangus DOMAIN[/bold] for full recon (emails + subdomains); "
+        "see [bold]rangus DOMAIN -h[/bold] for its options."
+    ),
+    rich_markup_mode="rich",
+    subcommand_metavar="DOMAIN | COMMAND [ARGS]...",
     add_completion=False,
     no_args_is_help=True,
     # Subcommands inherit this, so `rangus s -h` works too.
-    context_settings={"help_option_names": ["-h", "--help"]},
+    context_settings={"help_option_names": _HELP_OPTIONS},
 )
+
+# Full recon isn't a named command: `rangus example.com` runs it (see _DomainGroup).
+_recon_app = typer.Typer(add_completion=False, context_settings={"help_option_names": _HELP_OPTIONS})
 
 # Status, progress and errors go to stderr; results go to stdout.
 # That way `rangus subdomains x.com -f plain | other-tool` only pipes results.
@@ -334,7 +385,7 @@ def subdomains(
     )
 
 
-@app.command()
+@_recon_app.command()
 def recon(
     domain: str = typer.Argument(..., help="Target domain"),
     limit: int = LimitOpt,
@@ -345,7 +396,7 @@ def recon(
     diff_path: Path | None = DiffOpt,
     quiet: bool = QuietOpt,
 ) -> None:
-    """Run full passive recon (emails + subdomains). (alias: r)"""
+    """Run full passive recon (emails + subdomains) for DOMAIN."""
     domain, fmt, baseline = _prepare(domain, fmt, json_out, diff_path)
 
     err.print(f"[bold]Full passive recon for[/bold] {domain}\n")
@@ -561,7 +612,6 @@ def keys_delete(
 # --- Short aliases (hidden from --help; listed in each command's help) ----------------
 
 for _name, _fn in (
-    ("r", recon),
     ("s", subdomains),
     ("sub", subdomains),
     ("e", emails),

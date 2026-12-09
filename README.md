@@ -13,7 +13,7 @@ Built to be practical while clearly demonstrating OSINT methodology, ethical con
 |-----------------|----------------------------------------------------------------------|----------|
 | Emails          | CT-log identities + Wayback-archived contact pages + DuckDuckGo dorks; manual Google dorking via `--show-dorks` / `--import` | Working  |
 | Subdomains      | 5 keyless sources (crt.sh, CertSpotter, HackerTarget, subdomain.center, urlscan.io) + 4 optional keyed ones, queried in parallel and deduped | Working  |
-| Full recon      | Both modules in one run, one report                                  | Working  |
+| Full recon      | Both modules in one run, one report: just `rangus example.com`       | Working  |
 | Output formats  | Terminal table, JSON, CSV, plain (one result per line)               | Working  |
 | Diff mode       | Show only what's new since an earlier report (monitoring)            | Working  |
 | Monitor         | Scheduled multi-target recon from a TOML config, optional webhook    | Working  |
@@ -44,6 +44,12 @@ Requires Python 3.12+.
 ## Usage
 
 ```bash
+# Full recon (emails + subdomains): just give it a domain
+rangus example.com
+
+# Everything, saved as a JSON report
+rangus example.com -o report.json
+
 # Emails for a domain (terminal table)
 rangus emails example.com
 
@@ -54,25 +60,23 @@ rangus emails example.com --import saved-pages/
 # Subdomains only
 rangus subdomains example.com
 
-# Everything, saved as a JSON report
-rangus recon example.com -o report.json
-
 # Check rangus's version
 rangus --version
 ```
 
 ### Short names and flags
 
-Each command has short aliases, and the most common options have one-letter flags:
+Full recon has no command name: `rangus DOMAIN [OPTIONS]` runs it (`rangus example.com -h` lists its options). The other commands have short aliases, and the most common options have one-letter flags:
 
 | Command      | Aliases    |     | Option          | Short |
 |--------------|------------|-----|-----------------|-------|
-| `recon`      | `r`        |     | `--json`        | `-j`  |
-| `subdomains` | `s`, `sub` |     | `--diff`        | `-d`  |
-| `emails`     | `e`, `em`  |     | `--max-dorks`   | `-n`  |
-| `monitor`    | `m`        |     | `--show-dorks`  | `-s`  |
+| `subdomains` | `s`, `sub` |     | `--json`        | `-j`  |
+| `emails`     | `e`, `em`  |     | `--diff`        | `-d`  |
+| `monitor`    | `m`        |     | `--max-dorks`   | `-n`  |
+|              |            |     | `--show-dorks`  | `-s`  |
 
 ```bash
+rangus example.com -j -d state.json -o state.json
 rangus s example.com -j -d state.json -o state.json
 rangus e example.com -s
 ```
@@ -81,7 +85,7 @@ Domains are normalized, so `Example.com.`, `https://example.com/about` and `exam
 
 ### Output formats
 
-Every command takes `--format` / `-f`:
+Full recon and every command take `--format` / `-f`:
 
 | Format  | Use it for                                                        |
 |---------|-------------------------------------------------------------------|
@@ -95,7 +99,7 @@ Progress and status messages go to **stderr**, and results go to **stdout**, so 
 ```bash
 rangus subdomains example.com -f plain -q | sort -u > subs.txt
 rangus subdomains example.com -f plain -q | grep -E '^(dev|staging|test)\.'
-rangus recon example.com -f csv -o results.csv
+rangus example.com -f csv -o results.csv
 ```
 
 `--json` still works as a shortcut for `--format json`.
@@ -120,10 +124,10 @@ Put that in a cron job, and any output means something new appeared.
 
 A few details:
 - Only the sections a command actually ran are compared. `rangus subdomains --diff` never reports saved emails as gone.
-- In `recon`, if a module fails or is blocked, its results from the baseline are carried over into the saved report (with a note). That way the next run doesn't report them all as new again.
+- In full recon (`rangus example.com`), if a module fails or is blocked, its results from the baseline are carried over into the saved report (with a note). That way the next run doesn't report them all as new again.
 - "Gone" can mean a host really disappeared, or that a source was down or rate-limited on this run. Treat it as a hint, not a fact.
 - A `--diff` file for a different target, or one that isn't a rangus JSON report, is rejected with exit code 1.
-- If every subdomain source fails, `subdomains` exits with code 1 instead of saving an empty baseline (in `recon`, the previous subdomains are carried over).
+- If every subdomain source fails, `subdomains` exits with code 1 instead of saving an empty baseline (in full recon, the previous subdomains are carried over).
 
 ### Scheduled monitoring with `rangus monitor`
 

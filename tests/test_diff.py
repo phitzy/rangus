@@ -166,7 +166,7 @@ def test_cli_recon_blocked_emails_are_carried_over(current, tmp_path):
     current["subs"] = subs("a.example.com", "b.example.com")
     current["emails_blocked"] = True
     result = runner.invoke(
-        app, ["recon", "example.com", "-f", "json", "-q", "--diff", str(path), "-o", str(path)]
+        app, ["example.com", "-f", "json", "-q", "--diff", str(path), "-o", str(path)]
     )
     assert result.exit_code == 0, result.output
 
